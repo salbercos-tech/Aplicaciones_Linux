@@ -21,6 +21,10 @@ Cómo funciona:
     AppImage, script, binario local, enlace o entrada de menú.
   * Para obtener permisos de administrador se usa `pkexec`, que muestra
     la ventana de autenticación del sistema (polkit).
+  * La limpieza, sin permisos de administrador, solo elimina archivos
+    regulares de ~/.cache que tengan más de siete días y muestra el tamaño
+    aproximado liberado. También puede retirar accesos .desktop del usuario
+    cuyo ejecutable local ya no existe y comprueba que hayan desaparecido.
 
 Distribuciones soportadas:
     openSUSE/SUSE (zypper), Debian/Ubuntu y derivados (apt),
@@ -55,9 +59,11 @@ import re
 import select
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Optional
@@ -642,8 +648,16 @@ def parse_desktop_file(path: str) -> Optional[AppEntry]:
 
     if get("Type") != "Application":
         return None
-    if get("Hidden").lower() == "true" or get("NoDisplay").lower() == "true":
+    if get("Hidden").casefold() == "true" or get("NoDisplay").casefold() == "true":
         return None
+
+    try_exec = get("TryExec")
+    if try_exec:
+        try_exec_path = try_exec if os.path.isabs(try_exec) else shutil.which(try_exec)
+        if not try_exec_path or not os.path.isfile(try_exec_path) or not os.access(
+            try_exec_path, os.X_OK
+        ):
+            return None
 
     name = _localized(parser, "Name")
     exec_line = get("Exec")
@@ -837,13 +851,41 @@ def local_deletion_targets(entry) -> list:
             targets.append(program)
         elif os.path.isfile(program) and _is_inside(os.path.realpath(program), home):
             targets.append(program)
+        elif not os.path.lexists(program):
+            # Un lanzador del usuario cuyo ejecutable ya no existe es un
+            # residuo seguro de retirar, aunque no quede programa que borrar.
+            desktop = os.path.abspath(entry.path)
+            user_apps = os.path.abspath(
+                os.path.expanduser("~/.local/share/applications")
+            )
+            try:
+                desktop_info = os.lstat(desktop)
+            except OSError:
+                return []
+            if (
+                _is_inside(desktop, user_apps)
+                and stat.S_ISREG(desktop_info.st_mode)
+                and desktop_info.st_uid == os.getuid()
+            ):
+                targets.append(desktop)
+            return targets
 
     if not targets:
         # Sin un programa real que borrar no se ofrece la acción.
         return []
 
     desktop = os.path.abspath(entry.path)
-    if _is_inside(desktop, home) and (os.path.isfile(desktop) or os.path.islink(desktop)):
+    user_apps = os.path.abspath(os.path.expanduser("~/.local/share/applications"))
+    try:
+        desktop_info = os.lstat(desktop)
+    except OSError:
+        desktop_info = None
+    if (
+        desktop_info
+        and _is_inside(desktop, user_apps)
+        and stat.S_ISREG(desktop_info.st_mode)
+        and desktop_info.st_uid == os.getuid()
+    ):
         targets.append(desktop)
 
     unique = []
@@ -909,6 +951,7 @@ def resolve_packages(entries: list) -> None:
 def scan_applications() -> list:
     """Lee todos los menús y devuelve las aplicaciones ordenadas por nombre."""
     found = {}
+    seen = set()
     for source, directory in SOURCE_DIRS:
         if not os.path.isdir(directory):
             continue
@@ -917,8 +960,11 @@ def scan_applications() -> list:
         except OSError:
             continue
         for filename in filenames:
-            if not filename.endswith(".desktop") or filename in found:
+            if not filename.endswith(".desktop") or filename in seen:
                 continue
+            # Incluso un override oculto o inválido del usuario debe impedir
+            # que reaparezca la entrada del sistema con el mismo ID.
+            seen.add(filename)
             entry = parse_desktop_file(os.path.join(directory, filename))
             if entry is None:
                 continue
@@ -943,6 +989,205 @@ def privileged(command: list) -> Optional[list]:
     if not pkexec:
         return None
     return [pkexec] + command
+
+
+CACHE_CLEANUP_AGE_SECONDS = 7 * 24 * 60 * 60
+
+
+def _cache_root() -> str:
+    return os.path.abspath(os.path.expanduser("~/.cache"))
+
+
+def _is_within(path: str, root: str) -> bool:
+    try:
+        return os.path.commonpath((os.path.abspath(path), root)) == root
+    except (ValueError, OSError):
+        return False
+
+
+def find_cache_cleanup_candidates():
+    """Encuentra archivos regulares antiguos en la caché del usuario."""
+    root = _cache_root()
+    errors = []
+    candidates = []
+    try:
+        root_info = os.lstat(root)
+    except FileNotFoundError:
+        return candidates, errors
+    except OSError as exc:
+        return candidates, [f"{root}: {exc}"]
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.getuid():
+        return candidates, [f"No se limpiará la ruta de caché no segura: {root}"]
+
+    uid = os.getuid()
+    root_device = root_info.st_dev
+    cutoff = time.time() - CACHE_CLEANUP_AGE_SECONDS
+
+    def onerror(error):
+        errors.append(str(error))
+
+    for current, dirs, files in os.walk(root, topdown=True, followlinks=False, onerror=onerror):
+        safe_dirs = []
+        for name in dirs:
+            path = os.path.join(current, name)
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+                continue
+            if stat.S_ISDIR(info.st_mode) and info.st_dev == root_device:
+                safe_dirs.append(name)
+        dirs[:] = safe_dirs
+        for name in files:
+            path = os.path.join(current, name)
+            if not _is_within(path, root):
+                continue
+            try:
+                info = os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                errors.append(f"{path}: {exc}")
+                continue
+            if (
+                stat.S_ISREG(info.st_mode)
+                and info.st_uid == uid
+                and info.st_dev == root_device
+                and info.st_mtime < cutoff
+            ):
+                candidates.append((path, info.st_size))
+    return candidates, errors
+
+
+def clean_cache_candidates(candidates):
+    """Elimina solo los archivos candidatos que sigan siendo seguros."""
+    root = _cache_root()
+    uid = os.getuid()
+    try:
+        root_info = os.lstat(root)
+    except FileNotFoundError:
+        return 0, 0, []
+    except OSError as exc:
+        return 0, 0, [f"{root}: {exc}"]
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != uid:
+        return 0, 0, [f"No se limpiará la ruta de caché no segura: {root}"]
+    cutoff = time.time() - CACHE_CLEANUP_AGE_SECONDS
+    removed_bytes = 0
+    removed_count = 0
+    errors = []
+    for path, _scanned_size in candidates:
+        if not _is_within(path, root):
+            errors.append(f"Ruta fuera de la caché omitida: {path}")
+            continue
+        try:
+            info = os.lstat(path)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != uid
+                or info.st_dev != root_info.st_dev
+                or info.st_mtime >= cutoff
+            ):
+                continue
+            os.unlink(path)
+            removed_bytes += info.st_size
+            removed_count += 1
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+    return removed_bytes, removed_count, errors
+
+
+def find_orphaned_launcher_candidates():
+    """Encuentra lanzadores del usuario cuyo ejecutable local ya no existe."""
+    user_apps = os.path.abspath(os.path.expanduser("~/.local/share/applications"))
+    try:
+        root_info = os.lstat(user_apps)
+    except FileNotFoundError:
+        return [], []
+    except OSError as exc:
+        return [], [f"{user_apps}: {exc}"]
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.getuid():
+        return [], [f"No se revisará la carpeta de lanzadores no segura: {user_apps}"]
+
+    candidates = []
+    errors = []
+    for entry in scan_applications():
+        desktop = os.path.abspath(entry.path)
+        if (
+            entry.source != "local"
+            or not entry.local_target
+            or os.path.exists(entry.local_target)
+            or not _is_within(desktop, user_apps)
+        ):
+            continue
+        try:
+            info = os.lstat(desktop)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append(f"{desktop}: {exc}")
+            continue
+        if (
+            stat.S_ISREG(info.st_mode)
+            and info.st_uid == os.getuid()
+            and info.st_dev == root_info.st_dev
+        ):
+            candidates.append((entry.name, desktop, entry.local_target))
+    return candidates, errors
+
+
+def remove_orphaned_launchers(paths):
+    """Borra solo lanzadores confirmados bajo ~/.local/share/applications."""
+    user_apps = os.path.abspath(os.path.expanduser("~/.local/share/applications"))
+    try:
+        root_info = os.lstat(user_apps)
+    except FileNotFoundError:
+        return 0, [], []
+    except OSError as exc:
+        return 0, [str(exc)], []
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.getuid():
+        return 0, [f"No se limpiará la carpeta de lanzadores no segura: {user_apps}"], []
+
+    removed = 0
+    errors = []
+    for path in paths:
+        path = os.path.abspath(path)
+        if not _is_within(path, user_apps):
+            errors.append(f"Ruta fuera de la carpeta de lanzadores omitida: {path}")
+            continue
+        try:
+            info = os.lstat(path)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.getuid()
+                or info.st_dev != root_info.st_dev
+            ):
+                errors.append(f"No se eliminó una ruta que dejó de ser segura: {path}")
+                continue
+            os.unlink(path)
+            if os.path.lexists(path):
+                errors.append(f"El lanzador sigue presente tras borrarlo: {path}")
+            else:
+                removed += 1
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append(f"{path}: {exc}")
+
+    remaining, scan_errors = find_orphaned_launcher_candidates()
+    errors.extend(scan_errors)
+    return removed, errors, remaining
+
+
+def format_size(size: int) -> str:
+    value = float(size)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if value < 1024 or unit == "TiB":
+            return f"{value:.0f} {unit}" if unit == "B" else f"{value:.1f} {unit}"
+        value /= 1024
 
 
 def describe_return_code(code: int) -> str:
@@ -1275,6 +1520,12 @@ class UninstallerWindow(QMainWindow):
         self.clear_button.clicked.connect(lambda: self._set_all_visible(False))
         tools_row.addWidget(self.select_all_button)
         tools_row.addWidget(self.clear_button)
+        self.cleanup_button = QPushButton("Limpiar")
+        self.cleanup_button.setToolTip(
+            "Limpiar caché antigua y revisar accesos locales sin ejecutable"
+        )
+        self.cleanup_button.clicked.connect(self._on_cleanup_clicked)
+        tools_row.addWidget(self.cleanup_button)
         tools_row.addStretch(1)
 
         self.status_label = QLabel("Analizando el menú…")
@@ -1390,6 +1641,13 @@ class UninstallerWindow(QMainWindow):
                         f"{entry.name}\n{entry.detail}\n"
                         "Marca la casilla para borrar el archivo local.",
                     )
+                    if entry.local_kind in ("Ejecutable no encontrado", "Enlace roto"):
+                        item.setToolTip(
+                            0,
+                            f"{entry.name}\n{entry.detail}\n"
+                            "El ejecutable ya no existe. Solo se puede borrar "
+                            "el acceso .desktop local.",
+                        )
                 elif (
                     entry.source == "local"
                     and entry.local_target
@@ -1464,7 +1722,7 @@ class UninstallerWindow(QMainWindow):
         for index in range(self.tree.topLevelItemCount()):
             item = self.tree.topLevelItem(index)
             entry = item.data(0, Qt.ItemDataRole.UserRole)
-            if item.isHidden() or entry.package is None:
+            if item.isHidden() or (entry.package is None and not entry.local_files):
                 continue
             item.setCheckState(
                 0, Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
@@ -1578,6 +1836,12 @@ class UninstallerWindow(QMainWindow):
             self._progress_dialog.deleteLater()
         self._progress_dialog = None
         self._start_scan()
+
+    def _on_cleanup_clicked(self):
+        dialog = CleanupDialog(self)
+        dialog.exec()
+        if dialog.cleaned:
+            self._start_scan()
 
 
 # ---------------------------------------------------------------------------
@@ -2062,6 +2326,197 @@ class ProgressDialog(QDialog):
             self.cancelled = True
             self.status.setText("Cancelando…")
             self.close_button.setEnabled(False)
+            return
+        super().closeEvent(event)
+
+
+class CleanupDialog(QDialog):
+    scan_ready = Signal(object, object, object, object)
+    clean_done = Signal(object)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Limpiar residuos")
+        self.resize(700, 420)
+        self.setModal(True)
+        self._cache_candidates = []
+        self._launcher_candidates = []
+        self._working = True
+        self.cleaned = False
+
+        layout = QVBoxLayout(self)
+        self.status = QLabel(
+            "Buscando caché antigua y accesos de menú cuyo ejecutable ya no existe…"
+        )
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+
+        self.tree = QTreeWidget()
+        self.tree.setHeaderLabels(["Residuo", "Ruta"])
+        self.tree.setRootIsDecorated(False)
+        self.tree.setAlternatingRowColors(True)
+        self.tree.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.tree.header().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.tree, 1)
+
+        note = QLabel(
+            "Se pueden limpiar archivos regulares de ~/.cache con más de 7 días. "
+            "Los accesos rotos solo se borran de ~/.local/share/applications; "
+            "no se eliminan programas ni archivos del sistema."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: gray;")
+        layout.addWidget(note)
+
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        self.clean_button = QPushButton("Limpiar seleccionados")
+        self.clean_button.setEnabled(False)
+        self.clean_button.clicked.connect(self._start_clean)
+        buttons.addWidget(self.clean_button)
+        self.close_button = QPushButton("Cancelar")
+        self.close_button.setEnabled(False)
+        self.close_button.clicked.connect(self._close_or_cancel)
+        buttons.addWidget(self.close_button)
+        layout.addLayout(buttons)
+
+        self.scan_ready.connect(self._on_scan_ready)
+        self.clean_done.connect(self._on_clean_done)
+        threading.Thread(target=self._scan, daemon=True).start()
+
+    def _scan(self):
+        cache_candidates, cache_errors = find_cache_cleanup_candidates()
+        launcher_candidates, launcher_errors = find_orphaned_launcher_candidates()
+        self.scan_ready.emit(
+            cache_candidates, cache_errors, launcher_candidates, launcher_errors
+        )
+
+    def _on_scan_ready(self, cache_candidates, cache_errors, launchers, launcher_errors):
+        self._working = False
+        self._cache_candidates = cache_candidates
+        self._launcher_candidates = launchers
+        self.tree.clear()
+
+        if cache_candidates:
+            total = sum(size for _path, size in cache_candidates)
+            item = QTreeWidgetItem(
+                [
+                    f"Caché antigua · {len(cache_candidates)} archivos · {format_size(total)}",
+                    "~/.cache",
+                ]
+            )
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.CheckState.Checked)
+            item.setData(0, Qt.ItemDataRole.UserRole, "cache")
+            self.tree.addTopLevelItem(item)
+
+        for name, path, executable in launchers:
+            item = QTreeWidgetItem(
+                [f"{name} · ejecutable ausente", f"{path}\nEjecutable: {executable}"]
+            )
+            item.setToolTip(0, "Solo se quitará el acceso .desktop, no se borrará ningún programa.")
+            item.setFlags(item.flags() | Qt.ItemFlag.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.CheckState.Checked)
+            item.setData(0, Qt.ItemDataRole.UserRole, path)
+            self.tree.addTopLevelItem(item)
+
+        cache_count = len(cache_candidates)
+        cache_bytes = sum(size for _path, size in cache_candidates)
+        launcher_count = len(launchers)
+        self.status.setText(
+            f"Análisis: {cache_count} archivos de caché antiguos "
+            f"({format_size(cache_bytes)}) y {launcher_count} accesos rotos. "
+            "Revisa la lista y desmarca lo que quieras conservar."
+        )
+        self.clean_button.setEnabled(bool(cache_candidates or launchers))
+        self._append_errors(cache_errors + launcher_errors)
+        self.close_button.setEnabled(True)
+        self.close_button.setText("Cerrar")
+
+    def _start_clean(self):
+        if self._working:
+            return
+        selected_launchers = [
+            item.data(0, Qt.ItemDataRole.UserRole)
+            for index in range(self.tree.topLevelItemCount())
+            for item in [self.tree.topLevelItem(index)]
+            if item.checkState(0) == Qt.CheckState.Checked
+            and item.data(0, Qt.ItemDataRole.UserRole) != "cache"
+        ]
+        cache_checked = any(
+            self.tree.topLevelItem(index).data(0, Qt.ItemDataRole.UserRole) == "cache"
+            and self.tree.topLevelItem(index).checkState(0) == Qt.CheckState.Checked
+            for index in range(self.tree.topLevelItemCount())
+        )
+        if not cache_checked and not selected_launchers:
+            return
+        self._working = True
+        self.clean_button.setEnabled(False)
+        self.close_button.setEnabled(False)
+        self.status.setText("Limpiando y verificando los elementos seleccionados…")
+        cache_candidates = self._cache_candidates if cache_checked else []
+        threading.Thread(
+            target=self._clean,
+            args=(cache_candidates, selected_launchers),
+            daemon=True,
+        ).start()
+
+    def _clean(self, cache_candidates, launchers):
+        cache_bytes, cache_count, cache_errors = clean_cache_candidates(cache_candidates)
+        launcher_count, launcher_errors, remaining = remove_orphaned_launchers(launchers)
+        self.clean_done.emit(
+            {
+                "cache_bytes": cache_bytes,
+                "cache_count": cache_count,
+                "cache_errors": cache_errors,
+                "launcher_count": launcher_count,
+                "launcher_errors": launcher_errors,
+                "remaining": remaining,
+            }
+        )
+
+    def _on_clean_done(self, result):
+        self._working = False
+        self.cleaned = True
+        self.status.setText(
+            f"Verificación terminada. Caché: {format_size(result['cache_bytes'])} "
+            f"liberados al borrar {result['cache_count']} archivos. "
+            f"Accesos rotos eliminados: {result['launcher_count']}."
+        )
+        remaining = result["remaining"]
+        if remaining:
+            paths = "\n".join(path for _name, path, _exe in remaining[:8])
+            more = f"\n… y {len(remaining) - 8} más." if len(remaining) > 8 else ""
+            self.status.setText(
+                self.status.text()
+                + f"\n\nSiguen quedando {len(remaining)} accesos rotos "
+                f"(no seleccionados o no eliminables):\n{paths}{more}"
+            )
+        else:
+            self.status.setText(
+                self.status.text() + "\nNo quedan accesos locales rotos en el menú."
+            )
+        self._append_errors(result["cache_errors"] + result["launcher_errors"])
+        self.close_button.setEnabled(True)
+        self.close_button.setText("Cerrar")
+
+    def _append_errors(self, errors):
+        if errors:
+            details = "\n".join(errors[:5])
+            if len(errors) > 5:
+                details += f"\n… y {len(errors) - 5} errores más."
+            self.status.setText(
+                self.status.text() + f"\n\nNo se pudieron procesar algunos elementos:\n{details}"
+            )
+
+    def _close_or_cancel(self):
+        if self._working:
+            return
+        self.accept()
+
+    def closeEvent(self, event):
+        if self._working:
+            event.ignore()
             return
         super().closeEvent(event)
 
