@@ -69,6 +69,7 @@ TEXT_COLORS = (
     ("Verde", "#2ECC71"),
     ("Personalizado…", None),
 )
+DEFAULT_ACCENT = "#87FFAF"
 
 
 def home() -> Path:
@@ -566,6 +567,36 @@ def install_font_files(font_key: str, filenames: list[str]) -> int:
     return len(sources)
 
 
+def _flatten_grub_submenus(config_path: Path, flatten: bool) -> None:
+    """Aplana los submenús del grub.cfg generado.
+
+    Necesario en Fedora/RHEL/openSUSE: grub2-mkconfig + blscfg no respetan
+    GRUB_DISABLE_SUBMENU, así que hay que post-procesar el fichero generado.
+    Cuando ``flatten`` es False no se toca: grub-mkconfig ya agrupa por sí
+    mismo en Debian/Ubuntu/Arch.
+    """
+    if not flatten or not config_path.is_file():
+        return
+    try:
+        text = config_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    pattern = re.compile(
+        r"^[ \t]*submenu[ \t]+'[^']*'[ \t]+\$menuentry_id_option[ \t]+'[^']*'[ \t]*\{\n"
+        r"(?P<body>.*?)"
+        r"^[ \t]*\}[ \t]*$",
+        re.M | re.S,
+    )
+    new_text, count = pattern.subn(lambda m: m.group("body"), text)
+    if not count:
+        return
+    try:
+        shutil.copy2(config_path, config_path.with_name(config_path.name + ".bak-flatten"))
+    except OSError:
+        pass
+    config_path.write_text(new_text, encoding="utf-8")
+
+
 def apply_system_appearance(payload: dict) -> str:
     defaults = grub_defaults_path()
     if not defaults.is_file():
@@ -588,6 +619,8 @@ def apply_system_appearance(payload: dict) -> str:
         raise ValueError("Resolución no válida")
     color = str(payload.get("color", "#101014"))
     _hex_rgb(color)
+    accent = str(payload.get("accent", DEFAULT_ACCENT))
+    _hex_rgb(accent)
     submenu = payload.get("submenu", True)
     if not isinstance(submenu, bool):
         raise ValueError("Opción de submenús no válida")
@@ -666,7 +699,19 @@ def apply_system_appearance(payload: dict) -> str:
         '+ boot_menu {\n'
         '  left = 20%\n  top = 20%\n  width = 60%\n  height = 60%\n'
         '  item_color = "#D8DEE9"\n'
-        f'  selected_item_color = "{color.upper()}"\n'
+        f'  selected_item_color = "{accent.upper()}"\n'
+        '  selected_item_pixmap_style = ""\n'
+        '  icon_width = 24\n  icon_height = 24\n'
+        '  item_height = 28\n  item_spacing = 6\n'
+        '  item_font = "DejaVu Sans Regular 14"\n'
+        '}\n'
+        '+ label {\n'
+        '  id = "__timeout__"\n'
+        '  text = "Arranca en %d s"\n'
+        '  color = "#A0A8B8"\n'
+        '  align = "center"\n'
+        '  left = 0\n  top = 88%\n'
+        '  width = 100%\n  height = 10%\n'
         '}\n'
     )
     atomic_write(theme_dir / "theme.txt", theme_text)
@@ -693,6 +738,7 @@ def apply_system_appearance(payload: dict) -> str:
         raise RuntimeError(
             f"{Path(binary).name} falló ({completed.returncode}): {detail[-2000:]}"
         )
+    _flatten_grub_submenus(config_path, flatten=not submenu)
     return "GRUB actualizado. Reinicia para ver los cambios."
 
 
@@ -919,6 +965,7 @@ class GrubPage(Page):
     def __init__(self, app):
         super().__init__(app)
         self.color = "#101014"
+        self.accent_color = DEFAULT_ACCENT
         self.image_path = ""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
@@ -960,15 +1007,22 @@ class GrubPage(Page):
         self.image_label.setObjectName("hint")
         grid.addWidget(self.image_label, 4, 1)
         self.background_mode.currentIndexChanged.connect(self.update_background)
-        grid.addWidget(QLabel("Entradas:"), 5, 0)
+
+        grid.addWidget(QLabel("Color de acento:"), 5, 0)
+        self.accent_button = QPushButton()
+        self.accent_button.clicked.connect(self.pick_accent)
+        grid.addWidget(self.accent_button, 5, 1)
+        self.set_accent(self.accent_color)
+
+        grid.addWidget(QLabel("Entradas:"), 6, 0)
         self.submenu = QComboBox()
         self.submenu.addItem("Agrupar sistemas en submenús", True)
         self.submenu.addItem("Mostrar todas las entradas", False)
-        grid.addWidget(self.submenu, 5, 1)
+        grid.addWidget(self.submenu, 6, 1)
         self.apply_button = QPushButton("Aplicar cambios")
         self.apply_button.setObjectName("primary")
         self.apply_button.clicked.connect(self.apply)
-        grid.addWidget(self.apply_button, 6, 1)
+        grid.addWidget(self.apply_button, 7, 1)
         layout.addWidget(box)
         self.status = hint("")
         layout.addWidget(self.status)
@@ -988,10 +1042,26 @@ class GrubPage(Page):
             f"background:{self.color};color:{text};padding:5px 10px"
         )
 
+    def set_accent(self, value: str):
+        self.accent_color = value.upper()
+        color = QColor(self.accent_color)
+        text = "#000000" if color.value() > 150 else "#ffffff"
+        self.accent_button.setText(self.accent_color)
+        self.accent_button.setStyleSheet(
+            f"background:{self.accent_color};color:{text};padding:5px 10px"
+        )
+
     def pick_color(self):
         color = QColorDialog.getColor(QColor(self.color), self, "Fondo de GRUB")
         if color.isValid():
             self.set_color(color.name())
+
+    def pick_accent(self):
+        color = QColorDialog.getColor(
+            QColor(self.accent_color), self, "Color de acento de GRUB"
+        )
+        if color.isValid():
+            self.set_accent(color.name())
 
     def pick_image(self):
         filename, _ = QFileDialog.getOpenFileName(
@@ -1023,7 +1093,9 @@ class GrubPage(Page):
             image = self.image_path
         self.app.run_system(
             "set-appearance",
-            {"mode": mode, "color": self.color, "background_image": image,
+            {"mode": mode, "color": self.color,
+             "accent": self.accent_color,
+             "background_image": image,
              "submenu": self.submenu.currentData()},
             self.refresh,
         )
@@ -1051,7 +1123,7 @@ class GrubPage(Page):
             )
         else:
             self.warning.setText("")
-        self.warning.setVisible(not supported)
+        self.warning.setVisible(bool(self.warning.text()))
         state = self.grub_status()
         current = state.get("gfxmode") or "auto"
         index = self.resolution.findData(current)
@@ -1063,6 +1135,8 @@ class GrubPage(Page):
         self.submenu.setCurrentIndex(self.submenu.findData(state.get("submenu", True)))
         if state.get("color"):
             self.set_color(state["color"])
+        if state.get("accent"):
+            self.set_accent(state["accent"])
         if state.get("image"):
             self.background_mode.setCurrentIndex(self.background_mode.findData("image"))
             image = grub_theme_dir() / state["image"]
@@ -1073,29 +1147,42 @@ class GrubPage(Page):
             self.background_mode.setCurrentIndex(self.background_mode.findData("color"))
         self.status.setText(
             f"Resolución: {current} · "
-            f"Entradas: {'submenús' if state.get('submenu') else 'lista completa'}"
+            f"Entradas: {'submenús' if state.get('submenu') else 'lista completa'} · "
+            f"Acento: {self.accent_color}"
         )
 
     @staticmethod
     def grub_status():
-        result = {"gfxmode": None, "submenu": True, "color": None, "image": None}
+        result = {"gfxmode": None, "submenu": True,
+                  "color": None, "image": None, "accent": None}
         defaults = grub_defaults_path()
         if defaults.is_file():
             text = defaults.read_text(encoding="utf-8", errors="replace")
-            for key in ("GRUB_GFXMODE", "GRUB_DISABLE_SUBMENU", "GRUB_THEME"):
+            for key in ("GRUB_GFXMODE", "GRUB_DISABLE_SUBMENU"):
                 match = re.search(rf'^{key}="?([^"\n]*)"?', text, re.M)
-                if match:
-                    value = match.group(1).strip()
-                    if key == "GRUB_GFXMODE":
-                        result["gfxmode"] = value.split(",")[0]
-                    elif key == "GRUB_DISABLE_SUBMENU":
-                        result["submenu"] = value != "y"
+                if match and key == "GRUB_GFXMODE":
+                    result["gfxmode"] = match.group(1).strip().split(",")[0]
+                elif match and key == "GRUB_DISABLE_SUBMENU":
+                    result["submenu"] = match.group(1).strip() != "y"
+        # En distros que no respetan GRUB_DISABLE_SUBMENU (Fedora, RHEL,
+        # openSUSE) el estado real está en el grub.cfg generado.
+        cfg = grub_cfg_path()
+        if cfg.is_file():
+            try:
+                cfg_text = cfg.read_text(encoding="utf-8", errors="replace")
+                result["submenu"] = bool(re.search(r"(?m)^\s*submenu\s+", cfg_text))
+            except OSError:
+                pass
         theme = grub_theme_dir() / "theme.txt"
         if theme.is_file():
             text = theme.read_text(encoding="utf-8", errors="replace")
             color = re.search(r'(?m)^\s*desktop-color\s*:\s*"(#[0-9a-fA-F]{6})"', text)
+            accent = re.search(
+                r'(?m)^\s*selected_item_color\s*:\s*"(#[0-9a-fA-F]{6})"', text
+            )
             image = re.search(r'(?m)^\s*desktop-image\s*:\s*"([^"]+)"', text)
             result["color"] = color.group(1).upper() if color else None
+            result["accent"] = accent.group(1).upper() if accent else None
             result["image"] = image.group(1) if image else None
         return result
 
