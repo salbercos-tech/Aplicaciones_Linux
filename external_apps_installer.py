@@ -26,7 +26,7 @@ from urllib.parse import unquote, urljoin, urlparse
 import requests
 from PySide6 import QtCore, QtGui, QtSvg, QtWidgets
 
-__version__ = "1.0.1"
+__version__ = "1.1.0"
 
 JETBRAINS_TBA_API = (
     "https://data.services.jetbrains.com/products/releases"
@@ -3541,6 +3541,17 @@ class AppStatus:
     system_icon_file: str = ""
 
 
+def is_menu_entry_enabled(status: AppStatus) -> bool:
+    """Indica si la aplicación tiene actualmente una entrada en el menú de inicio."""
+    if status.state == "managed" and status.installed is not None:
+        desktop_file = status.installed.desktop_file
+        return bool(desktop_file) and Path(desktop_file).is_file()
+    if status.state == "system":
+        desktop_file = status.system_desktop_file
+        return bool(desktop_file) and Path(desktop_file).is_file()
+    return False
+
+
 class InstalledRegistry:
     """Registro persistente de aplicaciones gestionadas por este instalador."""
 
@@ -4036,6 +4047,7 @@ def integrate_appimage_with_gearlever(
     app: AppEntry,
     appimage_path: Path,
     progress: ProgressCallback | None = None,
+    add_to_menu: bool = True,
 ) -> tuple[Path, Path | None, Path | None]:
     """Integra un archivo AppImage en el sistema delegando la gestión en Gear Lever."""
     ensure_gearlever_installed(progress=progress)
@@ -4103,6 +4115,12 @@ def integrate_appimage_with_gearlever(
             updated_lines.append(f"X-Icon-Path={installed_icon}")
         desktop_file.write_text("\n".join(updated_lines) + "\n", encoding="utf-8")
         icon_file = installed_icon
+
+    if not add_to_menu and desktop_file is not None:
+        if desktop_file.is_symlink() or desktop_file.is_file():
+            desktop_file.unlink()
+        desktop_file = None
+        refresh_system_menu_caches(paths)
 
     return exec_path, desktop_file, icon_file
 
@@ -4188,15 +4206,16 @@ class AppInstaller:
         app: AppEntry,
         progress: ProgressCallback | None = None,
         session: requests.Session | None = None,
+        add_to_menu: bool = True,
     ) -> InstalledApp:
         def report(msg: str, pct: int | None = None) -> None:
             if progress is not None:
                 progress(msg, pct)
 
         if app.install_kind == "git_make_system":
-            return self._install_git_make_system(app, report=report)
+            return self._install_git_make_system(app, report=report, add_to_menu=add_to_menu)
         if app.install_kind == "system_package":
-            return self._install_system_package(app, report=report)
+            return self._install_system_package(app, report=report, add_to_menu=add_to_menu)
 
         report(f"Resolviendo enlace de descarga para {app.name}...", None)
         resolved = resolve_download_url(
@@ -4232,6 +4251,7 @@ class AppInstaller:
                     app=app,
                     appimage_path=download_path,
                     progress=progress,
+                    add_to_menu=add_to_menu,
                 )
                 install_dir = download_path.parent
                 self.paths.bin_dir.mkdir(parents=True, exist_ok=True)
@@ -4257,7 +4277,10 @@ class AppInstaller:
                     installed_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
                 )
                 self.registry.put(record)
-                report(f"{app.name} integrado en el sistema con Gear Lever.", 100)
+                if add_to_menu:
+                    report(f"{app.name} integrado en el sistema con Gear Lever.", 100)
+                else:
+                    report(f"{app.name} instalado con Gear Lever (sin entrada en el menú).", 100)
                 return record
 
             install_dir = self.paths.apps_dir / app.id
@@ -4265,13 +4288,15 @@ class AppInstaller:
             _unpack_package(download_path, resolved, install_dir)
 
             exec_path = _locate_executable(install_dir, app)
-            report("Integrando en el menú del sistema...", None)
-            desktop_res = integrate_desktop_entry(
-                self.paths,
-                app=app,
-                exec_path=exec_path,
-                install_dir=install_dir,
-            )
+            desktop_res: DesktopIntegrationResult | None = None
+            if add_to_menu:
+                report("Integrando en el menú de inicio...", None)
+                desktop_res = integrate_desktop_entry(
+                    self.paths,
+                    app=app,
+                    exec_path=exec_path,
+                    install_dir=install_dir,
+                )
 
             record = InstalledApp(
                 app_id=app.id,
@@ -4281,13 +4306,16 @@ class AppInstaller:
                 resolved_url=resolved.url,
                 install_dir=str(install_dir),
                 exec_path=str(exec_path),
-                desktop_file=str(desktop_res.desktop_file),
-                icon_file=str(desktop_res.icon_file) if desktop_res.icon_file else "",
-                bin_symlink=str(desktop_res.bin_symlink) if desktop_res.bin_symlink else "",
+                desktop_file=str(desktop_res.desktop_file) if desktop_res else "",
+                icon_file=str(desktop_res.icon_file) if desktop_res and desktop_res.icon_file else "",
+                bin_symlink=str(desktop_res.bin_symlink) if desktop_res and desktop_res.bin_symlink else "",
                 installed_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
             )
             self.registry.put(record)
-            report(f"{app.name} instalado e integrado en el menú.", 100)
+            if add_to_menu:
+                report(f"{app.name} instalado e integrado en el menú de inicio.", 100)
+            else:
+                report(f"{app.name} instalado sin entrada en el menú de inicio.", 100)
             return record
         finally:
             if not is_appimage and download_path.exists():
@@ -4297,6 +4325,7 @@ class AppInstaller:
         self,
         app: AppEntry,
         report: Callable[[str, int | None], None],
+        add_to_menu: bool = True,
     ) -> InstalledApp:
         distro = detect_distro()
         repo_dir = self.paths.apps_dir / app.id
@@ -4325,14 +4354,16 @@ class AppInstaller:
         else:
             exec_path = repo_dir
 
-        report("Integrando en el menú del sistema...", None)
-        desktop_res = integrate_desktop_entry(
-            self.paths,
-            app=app,
-            exec_path=exec_path,
-            install_dir=repo_dir,
-            create_symlink=False,
-        )
+        desktop_res: DesktopIntegrationResult | None = None
+        if add_to_menu:
+            report("Integrando en el menú de inicio...", None)
+            desktop_res = integrate_desktop_entry(
+                self.paths,
+                app=app,
+                exec_path=exec_path,
+                install_dir=repo_dir,
+                create_symlink=False,
+            )
         record = InstalledApp(
             app_id=app.id,
             name=app.name,
@@ -4341,8 +4372,8 @@ class AppInstaller:
             resolved_url=app.url,
             install_dir=str(repo_dir),
             exec_path=str(exec_path),
-            desktop_file=str(desktop_res.desktop_file),
-            icon_file=str(desktop_res.icon_file) if desktop_res.icon_file else "",
+            desktop_file=str(desktop_res.desktop_file) if desktop_res else "",
+            icon_file=str(desktop_res.icon_file) if desktop_res and desktop_res.icon_file else "",
             bin_symlink="",
             installed_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
@@ -4354,6 +4385,7 @@ class AppInstaller:
         self,
         app: AppEntry,
         report: Callable[[str, int | None], None],
+        add_to_menu: bool = True,
     ) -> InstalledApp:
         distro = detect_distro()
         app_dir = self.paths.apps_dir / app.id
@@ -4383,14 +4415,16 @@ class AppInstaller:
         else:
             exec_path = Path(shutil.which(app.binary_name or app.id) or (app.binary_name or app.id))
 
-        report("Integrando en el menú del sistema...", None)
-        desktop_res = integrate_desktop_entry(
-            self.paths,
-            app=app,
-            exec_path=exec_path,
-            install_dir=app_dir,
-            create_symlink=False,
-        )
+        desktop_res: DesktopIntegrationResult | None = None
+        if add_to_menu:
+            report("Integrando en el menú de inicio...", None)
+            desktop_res = integrate_desktop_entry(
+                self.paths,
+                app=app,
+                exec_path=exec_path,
+                install_dir=app_dir,
+                create_symlink=False,
+            )
         record = InstalledApp(
             app_id=app.id,
             name=app.name,
@@ -4399,14 +4433,106 @@ class AppInstaller:
             resolved_url=app.url,
             install_dir=str(app_dir),
             exec_path=str(exec_path),
-            desktop_file=str(desktop_res.desktop_file),
-            icon_file=str(desktop_res.icon_file) if desktop_res.icon_file else "",
+            desktop_file=str(desktop_res.desktop_file) if desktop_res else "",
+            icon_file=str(desktop_res.icon_file) if desktop_res and desktop_res.icon_file else "",
             bin_symlink="",
             installed_at=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
         self.registry.put(record)
         report(f"{app.name} instalado e integrado correctamente.", 100)
         return record
+
+    def set_menu_entry(
+        self,
+        app: AppEntry,
+        enabled: bool,
+        progress: ProgressCallback | None = None,
+    ) -> None:
+        """Añade o quita la entrada de la aplicación en el menú de inicio del sistema."""
+        def report(msg: str, pct: int | None = None) -> None:
+            if progress is not None:
+                progress(msg, pct)
+
+        status = self.get_status(app)
+        if status.state == "managed" and status.installed is not None:
+            record = status.installed
+            if enabled:
+                if record.desktop_file and Path(record.desktop_file).is_file():
+                    return
+                exec_path = Path(record.exec_path)
+                if not exec_path.exists():
+                    raise InstallError(
+                        f"No se encontró el ejecutable de {app.name} para añadirlo al menú de inicio."
+                    )
+                install_dir = Path(record.install_dir) if record.install_dir else self.paths.apps_dir / app.id
+                report(f"Añadiendo {app.name} al menú de inicio...", None)
+                integration = integrate_desktop_entry(
+                    self.paths,
+                    app=app,
+                    exec_path=exec_path,
+                    install_dir=install_dir,
+                    create_symlink=False,
+                )
+                record.desktop_file = str(integration.desktop_file)
+                if integration.icon_file is not None:
+                    record.icon_file = str(integration.icon_file)
+                self.registry.put(record)
+                report(f"{app.name} añadido al menú de inicio.", 100)
+            else:
+                report(f"Quitando {app.name} del menú de inicio...", None)
+                remove_desktop_integration(
+                    self.paths,
+                    desktop_file=Path(record.desktop_file) if record.desktop_file else None,
+                    icon_file=None,
+                    bin_symlink=None,
+                )
+                record.desktop_file = ""
+                self.registry.put(record)
+                report(f"{app.name} quitado del menú de inicio.", 100)
+            return
+
+        if status.state == "system":
+            if enabled:
+                if status.system_desktop_file and Path(status.system_desktop_file).is_file():
+                    return
+                if not status.system_exec_path:
+                    raise InstallError(
+                        f"No se encontró el ejecutable de {app.name} para añadirlo al menú de inicio."
+                    )
+                exec_path = Path(status.system_exec_path)
+                if not exec_path.exists():
+                    raise InstallError(
+                        f"No se encontró el ejecutable de {app.name} para añadirlo al menú de inicio."
+                    )
+                install_dir = self.paths.apps_dir / app.id
+                install_dir.mkdir(parents=True, exist_ok=True)
+                report(f"Añadiendo {app.name} al menú de inicio...", None)
+                integrate_desktop_entry(
+                    self.paths,
+                    app=app,
+                    exec_path=exec_path,
+                    install_dir=install_dir,
+                    create_symlink=False,
+                )
+                report(f"{app.name} añadido al menú de inicio.", 100)
+            else:
+                report(f"Quitando {app.name} del menú de inicio...", None)
+                desktop_file = (
+                    Path(status.system_desktop_file) if status.system_desktop_file else None
+                )
+                # Nunca borrar entradas del sistema ajenas al directorio del usuario.
+                if desktop_file is not None and not _is_within(desktop_file, self.paths.applications_dir):
+                    desktop_file = None
+                remove_desktop_integration(
+                    self.paths,
+                    desktop_file=desktop_file,
+                    icon_file=None,
+                    bin_symlink=None,
+                )
+                report(f"{app.name} quitado del menú de inicio.", 100)
+            return
+
+        raise InstallError(f"{app.name} no está instalado.")
 
     def uninstall(
         self,
@@ -4614,10 +4740,11 @@ class InstallWorker(QtCore.QObject):
     progress = QtCore.Signal(str, int)
     finished = QtCore.Signal(bool, str)
 
-    def __init__(self, installer: AppInstaller, app: AppEntry) -> None:
+    def __init__(self, installer: AppInstaller, app: AppEntry, add_to_menu: bool = True) -> None:
         super().__init__()
         self.installer = installer
         self.app = app
+        self.add_to_menu = add_to_menu
 
     @QtCore.Slot()
     def run(self) -> None:
@@ -4625,11 +4752,13 @@ class InstallWorker(QtCore.QObject):
             record = self.installer.install(
                 self.app,
                 progress=lambda msg, pct: self.progress.emit(msg, -1 if pct is None else pct),
+                add_to_menu=self.add_to_menu,
             )
             ver = f" v{record.version}" if record.version else ""
+            destino = "e integrado en el menú de inicio" if self.add_to_menu else "(sin entrada en el menú de inicio)"
             self.finished.emit(
                 True,
-                f"{self.app.name}{ver} instalado en {record.install_dir} e integrado en el menú.",
+                f"{self.app.name}{ver} instalado en {record.install_dir} {destino}.",
             )
         except Exception as exc:
             self.finished.emit(False, str(exc))
@@ -4656,6 +4785,32 @@ class UninstallWorker(QtCore.QObject):
                 progress=lambda msg, pct: self.progress.emit(msg, -1 if pct is None else pct),
             )
             self.finished.emit(True, f"{self.app.name} desinstalado correctamente.")
+        except Exception as exc:
+            self.finished.emit(False, str(exc))
+
+
+class MenuToggleWorker(QtCore.QObject):
+    """Añade o quita una aplicación del menú de inicio sin bloquear la interfaz."""
+
+    progress = QtCore.Signal(str, int)
+    finished = QtCore.Signal(bool, str)
+
+    def __init__(self, installer: AppInstaller, app: AppEntry, enabled: bool) -> None:
+        super().__init__()
+        self.installer = installer
+        self.app = app
+        self.enabled = enabled
+
+    @QtCore.Slot()
+    def run(self) -> None:
+        try:
+            self.installer.set_menu_entry(
+                self.app,
+                self.enabled,
+                progress=lambda msg, pct: self.progress.emit(msg, -1 if pct is None else pct),
+            )
+            accion = "añadida al" if self.enabled else "quitada del"
+            self.finished.emit(True, f"{self.app.name} {accion} menú de inicio.")
         except Exception as exc:
             self.finished.emit(False, str(exc))
 
@@ -4853,6 +5008,7 @@ class AppCard(QtWidgets.QFrame):
     uninstall_requested = QtCore.Signal(object)
     launch_requested = QtCore.Signal(object)
     remove_catalog_requested = QtCore.Signal(object)
+    menu_toggled = QtCore.Signal(object, bool)
 
     def __init__(
         self,
@@ -4865,6 +5021,7 @@ class AppCard(QtWidgets.QFrame):
         self.app = app
         self.status = status
         self.paths = paths
+        self._updating_menu_state = False
         self.setObjectName("AppCard")
         self.setFrameShape(QtWidgets.QFrame.Shape.StyledPanel)
 
@@ -4915,6 +5072,15 @@ class AppCard(QtWidgets.QFrame):
         btn_row.setSpacing(8)
         btn_row.setAlignment(QtCore.Qt.AlignmentFlag.AlignVCenter | QtCore.Qt.AlignmentFlag.AlignRight)
 
+        self.menu_checkbox = QtWidgets.QCheckBox("Menú de inicio")
+        self.menu_checkbox.setToolTip(
+            "Añadir esta aplicación al menú de inicio del sistema. "
+            "Al instalar, se activa por defecto."
+        )
+        self.menu_checkbox.setChecked(True)
+        self.menu_checkbox.toggled.connect(self._on_menu_checkbox_toggled)
+        btn_row.addWidget(self.menu_checkbox)
+
         self.launch_btn = QtWidgets.QPushButton("Abrir")
         self.launch_btn.setObjectName("SecondaryButton")
         self.launch_btn.clicked.connect(lambda: self.launch_requested.emit(self.app))
@@ -4954,6 +5120,10 @@ class AppCard(QtWidgets.QFrame):
         root.addWidget(self.progress_label)
 
         self.apply_status(status)
+
+    def _on_menu_checkbox_toggled(self, checked: bool) -> None:
+        if not self._updating_menu_state:
+            self.menu_toggled.emit(self.app, checked)
 
     def apply_status(self, status: AppStatus) -> None:
         """Actualiza badges y botones según el estado actual de instalación."""
@@ -5008,6 +5178,14 @@ class AppCard(QtWidgets.QFrame):
             if self.remove_btn is not None:
                 self.remove_btn.setEnabled(True)
 
+        # Por defecto, al instalar la app se añadirá al menú de inicio.
+        self._updating_menu_state = True
+        try:
+            checked = True if status.state == "not_installed" else is_menu_entry_enabled(status)
+            self.menu_checkbox.setChecked(checked)
+        finally:
+            self._updating_menu_state = False
+
         self.status_badge.style().unpolish(self.status_badge)
         self.status_badge.style().polish(self.status_badge)
 
@@ -5029,6 +5207,7 @@ class AppCard(QtWidgets.QFrame):
         can_open = not busy and self.status.state != "not_installed"
         self.uninstall_btn.setEnabled(can_uninstall)
         self.launch_btn.setEnabled(can_open and self.launch_btn.isVisible())
+        self.menu_checkbox.setEnabled(not busy)
         if self.remove_btn is not None:
             self.remove_btn.setEnabled(not busy and self.status.state != "managed")
 
@@ -5116,7 +5295,7 @@ class MainWindow(QtWidgets.QMainWindow):
         title = QtWidgets.QLabel("Aplicaciones externas")
         title.setObjectName("HeaderTitle")
         subtitle = QtWidgets.QLabel(
-            "Instala y desinstala software fuera de los repositorios integrándolo en tu menú."
+            "Instala y desinstala software fuera de los repositorios integrándolo en tu menú de inicio."
         )
         subtitle.setObjectName("HeaderSubtitle")
         header_text.addWidget(title)
@@ -5198,6 +5377,7 @@ class MainWindow(QtWidgets.QMainWindow):
             card.uninstall_requested.connect(self._on_uninstall_requested)
             card.launch_requested.connect(self._on_launch_requested)
             card.remove_catalog_requested.connect(self._on_remove_catalog_requested)
+            card.menu_toggled.connect(self._on_menu_toggled)
             self.cards_layout.insertWidget(self.cards_layout.count() - 1, card)
             self.cards[app.id] = card
 
@@ -5248,13 +5428,34 @@ class MainWindow(QtWidgets.QMainWindow):
         if card is None:
             return
 
-        self._launch_install_worker(app, card)
+        self._launch_install_worker(app, card, add_to_menu=card.menu_checkbox.isChecked())
 
-    def _launch_install_worker(self, app: AppEntry, card: AppCard) -> None:
+    def _launch_install_worker(self, app: AppEntry, card: AppCard, add_to_menu: bool = True) -> None:
         """Lanza el worker de instalación directamente."""
         card.set_busy(True, "Preparando descarga...", -1)
         self.log(f"Iniciando instalación de {app.name} desde {app.url}...")
-        self._start_worker(InstallWorker(self.installer, app))
+        self._start_worker(InstallWorker(self.installer, app, add_to_menu=add_to_menu))
+
+    def _on_menu_toggled(self, app: AppEntry, enabled: bool) -> None:
+        """Añade o quita la entrada del menú de inicio de una app ya instalada."""
+        card = self.cards.get(app.id)
+        if card is None:
+            return
+
+        status = self.installer.get_status(app)
+        if status.state == "not_installed":
+            if enabled:
+                self.log(f"{app.name} se añadirá al menú de inicio al instalarla.")
+            else:
+                self.log(f"{app.name} no se añadirá al menú de inicio al instalarla.")
+            return
+
+        card.set_busy(True, "Actualizando menú de inicio...", -1)
+        self.log(
+            f"{'Añadiendo' if enabled else 'Quitando'} {app.name} "
+            f"{'al' if enabled else 'del'} menú de inicio..."
+        )
+        self._start_worker(MenuToggleWorker(self.installer, app, enabled))
 
     def _on_uninstall_requested(self, app: AppEntry) -> None:
         card = self.cards.get(app.id)
@@ -5304,7 +5505,7 @@ class MainWindow(QtWidgets.QMainWindow):
     @QtCore.Slot(str, int)
     def _on_worker_progress(self, message: str, percent: int) -> None:
         worker = self.sender()
-        if not isinstance(worker, (InstallWorker, UninstallWorker)):
+        if not isinstance(worker, (InstallWorker, UninstallWorker, MenuToggleWorker)):
             self.log("Error interno: no se pudo identificar la operación en curso.")
             return
 
@@ -5315,7 +5516,7 @@ class MainWindow(QtWidgets.QMainWindow):
     @QtCore.Slot(bool, str)
     def _on_worker_finished(self, ok: bool, message: str) -> None:
         worker = self.sender()
-        if not isinstance(worker, (InstallWorker, UninstallWorker)):
+        if not isinstance(worker, (InstallWorker, UninstallWorker, MenuToggleWorker)):
             self.log("Error interno: no se pudo identificar la operación completada.")
             return
 
