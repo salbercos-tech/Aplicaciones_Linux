@@ -13,9 +13,11 @@ import pwd
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
+import zlib
 from pathlib import Path
 
 try:
@@ -70,6 +72,13 @@ TEXT_COLORS = (
     ("Personalizado…", None),
 )
 DEFAULT_ACCENT = "#87FFAF"
+DEFAULT_GRUB_TEXT = "#D8DEE9"
+# Distros que generan las entradas desde BLS (Boot Loader Specification) y, por
+# tanto, ignoran GRUB_DISABLE_SUBMENU hasta desactivar GRUB_ENABLE_BLSCFG.
+BLS_IDENTIFIERS = {
+    "fedora", "rhel", "centos", "rocky", "almalinux", "alma", "nobara",
+    "bazzite", "oracle", "ol", "scientific", "cloudlinux",
+}
 
 
 def home() -> Path:
@@ -375,6 +384,42 @@ def _hex_rgb(value: str) -> str:
     return ",".join(str(int(value[i:i + 2], 16)) for i in (0, 2, 4))
 
 
+def write_solid_png(path: Path, hex_color: str, width: int = 8, height: int = 2) -> None:
+    """Genera un PNG sólido mínimo sin dependencias externas.
+
+    Se usa para el subrayado del menú de GRUB: un único slice ``_s`` (borde
+    inferior) del pixmap style dibuja una línea bajo la entrada seleccionada.
+    """
+    value = hex_color.strip().lstrip("#")
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", value):
+        raise ValueError("Color no válido")
+    red, green, blue = (int(value[i:i + 2], 16) for i in (0, 2, 4))
+    row = b"\x00" + bytes((red, green, blue)) * width
+    raw = row * height
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        body = tag + data
+        return (
+            struct.pack(">I", len(data))
+            + body
+            + struct.pack(">I", zlib.crc32(body) & 0xFFFFFFFF)
+        )
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress(raw, 9))
+        + chunk(b"IEND", b"")
+    )
+    path.write_bytes(png)
+
+
+def is_bls_distro() -> bool:
+    """True si la distribución construye el menú desde entradas BLS."""
+    distro_id, id_like = os_release_ids()
+    return bool({distro_id.lower(), *id_like} & BLS_IDENTIFIERS)
+
+
 def apply_konsole(foreground: str, background: str, opacity: float) -> None:
     if not 0.25 <= opacity <= 1:
         raise ValueError("La opacidad debe estar entre 25% y 100%")
@@ -621,6 +666,11 @@ def apply_system_appearance(payload: dict) -> str:
     _hex_rgb(color)
     accent = str(payload.get("accent", DEFAULT_ACCENT))
     _hex_rgb(accent)
+    text_color = str(payload.get("text", DEFAULT_GRUB_TEXT))
+    _hex_rgb(text_color)
+    underline = payload.get("underline", False)
+    if not isinstance(underline, bool):
+        raise ValueError("Opción de subrayado no válida")
     submenu = payload.get("submenu", True)
     if not isinstance(submenu, bool):
         raise ValueError("Opción de submenús no válida")
@@ -672,10 +722,20 @@ def apply_system_appearance(payload: dict) -> str:
     else:
         set_value("GRUB_GFXMODE", f"{mode},{mode}x32,auto")
         set_value("GRUB_GFXPAYLOAD_LINUX", "keep")
+    bls = is_bls_distro()
     if submenu:
         remove_value("GRUB_DISABLE_SUBMENU")
+        if bls:
+            # Fedora/RHEL generan las entradas desde BLS e ignoran
+            # GRUB_DISABLE_SUBMENU; para recuperar los submenús hay que
+            # desactivar BLS y volver a enumerar los kernels con 10_linux.
+            set_value("GRUB_ENABLE_BLSCFG", "false")
     else:
         set_value("GRUB_DISABLE_SUBMENU", "y")
+        if bls:
+            # Restaura el comportamiento por defecto (BLS activo) para que
+            # los kernels nuevos se sigan detectando automáticamente.
+            remove_value("GRUB_ENABLE_BLSCFG")
     if not any(line.startswith("GRUB_TERMINAL=") for line in lines):
         set_value("GRUB_TERMINAL_OUTPUT", "gfxterm")
     atomic_write(defaults, "\n".join(lines) + "\n")
@@ -693,14 +753,26 @@ def apply_system_appearance(payload: dict) -> str:
         candidate = theme_dir / f"background.{extension}"
         if candidate.name != selected_image and candidate.exists():
             candidate.unlink()
+    underline_files = list(theme_dir.glob("underline_*.png"))
+    for stale in underline_files:
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    selected_style = ""
+    if underline:
+        # Sólo el borde inferior (_s): GRUB lo escala en horizontal y dibuja
+        # una línea bajo la entrada seleccionada.
+        write_solid_png(theme_dir / "underline_s.png", accent)
+        selected_style = "underline_*.png"
     theme_text = (
         f'desktop-color: "{color.upper()}"\n'
         f"{image_line}"
         '+ boot_menu {\n'
         '  left = 20%\n  top = 20%\n  width = 60%\n  height = 60%\n'
-        '  item_color = "#D8DEE9"\n'
+        f'  item_color = "{text_color.upper()}"\n'
         f'  selected_item_color = "{accent.upper()}"\n'
-        '  selected_item_pixmap_style = ""\n'
+        f'  selected_item_pixmap_style = "{selected_style}"\n'
         '  icon_width = 24\n  icon_height = 24\n'
         '  item_height = 28\n  item_spacing = 6\n'
         '  item_font = "DejaVu Sans Regular 14"\n'
@@ -966,15 +1038,17 @@ class GrubPage(Page):
         super().__init__(app)
         self.color = "#101014"
         self.accent_color = DEFAULT_ACCENT
+        self.text_color = DEFAULT_GRUB_TEXT
         self.image_path = ""
         layout = QVBoxLayout(self)
         layout.setContentsMargins(28, 24, 28, 24)
         layout.setSpacing(14)
         layout.addWidget(page_title("Personalizar GRUB"))
         layout.addWidget(hint(
-            "Fondo sólido o imagen, resolución del menú y agrupación de entradas. "
-            "Al aplicar, el sistema pedirá autenticación de administrador. "
-            "Los cambios se ven al reiniciar."
+            "Fondo sólido o imagen, resolución del menú, color del texto y del "
+            "acento, subrayado de la entrada seleccionada y agrupación de "
+            "entradas. Al aplicar, el sistema pedirá autenticación de "
+            "administrador. Los cambios se ven al reiniciar."
         ))
         box = QGroupBox("Apariencia y menú")
         grid = QGridLayout(box)
@@ -1014,15 +1088,25 @@ class GrubPage(Page):
         grid.addWidget(self.accent_button, 5, 1)
         self.set_accent(self.accent_color)
 
-        grid.addWidget(QLabel("Entradas:"), 6, 0)
+        grid.addWidget(QLabel("Color del texto:"), 6, 0)
+        self.text_button = QPushButton()
+        self.text_button.clicked.connect(self.pick_text)
+        grid.addWidget(self.text_button, 6, 1)
+        self.set_text(self.text_color)
+
+        grid.addWidget(QLabel("Subrayado:"), 7, 0)
+        self.underline = QCheckBox("Subrayar la entrada seleccionada")
+        grid.addWidget(self.underline, 7, 1)
+
+        grid.addWidget(QLabel("Entradas:"), 8, 0)
         self.submenu = QComboBox()
         self.submenu.addItem("Agrupar sistemas en submenús", True)
         self.submenu.addItem("Mostrar todas las entradas", False)
-        grid.addWidget(self.submenu, 6, 1)
+        grid.addWidget(self.submenu, 8, 1)
         self.apply_button = QPushButton("Aplicar cambios")
         self.apply_button.setObjectName("primary")
         self.apply_button.clicked.connect(self.apply)
-        grid.addWidget(self.apply_button, 7, 1)
+        grid.addWidget(self.apply_button, 9, 1)
         layout.addWidget(box)
         self.status = hint("")
         layout.addWidget(self.status)
@@ -1051,6 +1135,15 @@ class GrubPage(Page):
             f"background:{self.accent_color};color:{text};padding:5px 10px"
         )
 
+    def set_text(self, value: str):
+        self.text_color = value.upper()
+        color = QColor(self.text_color)
+        text = "#000000" if color.value() > 150 else "#ffffff"
+        self.text_button.setText(self.text_color)
+        self.text_button.setStyleSheet(
+            f"background:{self.text_color};color:{text};padding:5px 10px"
+        )
+
     def pick_color(self):
         color = QColorDialog.getColor(QColor(self.color), self, "Fondo de GRUB")
         if color.isValid():
@@ -1062,6 +1155,13 @@ class GrubPage(Page):
         )
         if color.isValid():
             self.set_accent(color.name())
+
+    def pick_text(self):
+        color = QColorDialog.getColor(
+            QColor(self.text_color), self, "Color del texto de GRUB"
+        )
+        if color.isValid():
+            self.set_text(color.name())
 
     def pick_image(self):
         filename, _ = QFileDialog.getOpenFileName(
@@ -1095,6 +1195,8 @@ class GrubPage(Page):
             "set-appearance",
             {"mode": mode, "color": self.color,
              "accent": self.accent_color,
+             "text": self.text_color,
+             "underline": self.underline.isChecked(),
              "background_image": image,
              "submenu": self.submenu.currentData()},
             self.refresh,
@@ -1133,10 +1235,22 @@ class GrubPage(Page):
         else:
             self.resolution.setCurrentIndex(index)
         self.submenu.setCurrentIndex(self.submenu.findData(state.get("submenu", True)))
+        if self.submenu.currentData() and is_bls_distro():
+            note = (
+                "En Fedora/RHEL los submenús requieren desactivar BLS "
+                "(GRUB_ENABLE_BLSCFG=false); se hará al aplicar. Los kernels "
+                "nuevos seguirán apareciendo tras regenerar GRUB."
+            )
+            existing = self.warning.text().strip()
+            self.warning.setText(f"{existing} {note}".strip() if existing else note)
+            self.warning.setVisible(True)
         if state.get("color"):
             self.set_color(state["color"])
         if state.get("accent"):
             self.set_accent(state["accent"])
+        if state.get("text"):
+            self.set_text(state["text"])
+        self.underline.setChecked(bool(state.get("underline")))
         if state.get("image"):
             self.background_mode.setCurrentIndex(self.background_mode.findData("image"))
             image = grub_theme_dir() / state["image"]
@@ -1148,13 +1262,14 @@ class GrubPage(Page):
         self.status.setText(
             f"Resolución: {current} · "
             f"Entradas: {'submenús' if state.get('submenu') else 'lista completa'} · "
-            f"Acento: {self.accent_color}"
+            f"Acento: {self.accent_color} · Texto: {self.text_color}"
         )
 
     @staticmethod
     def grub_status():
         result = {"gfxmode": None, "submenu": True,
-                  "color": None, "image": None, "accent": None}
+                  "color": None, "image": None, "accent": None,
+                  "text": None, "underline": False}
         defaults = grub_defaults_path()
         if defaults.is_file():
             text = defaults.read_text(encoding="utf-8", errors="replace")
@@ -1176,13 +1291,25 @@ class GrubPage(Page):
         theme = grub_theme_dir() / "theme.txt"
         if theme.is_file():
             text = theme.read_text(encoding="utf-8", errors="replace")
-            color = re.search(r'(?m)^\s*desktop-color\s*:\s*"(#[0-9a-fA-F]{6})"', text)
-            accent = re.search(
-                r'(?m)^\s*selected_item_color\s*:\s*"(#[0-9a-fA-F]{6})"', text
+            color = re.search(
+                r'(?m)^\s*desktop-color\s*[=:]\s*"(#[0-9a-fA-F]{6})"', text
             )
-            image = re.search(r'(?m)^\s*desktop-image\s*:\s*"([^"]+)"', text)
+            accent = re.search(
+                r'(?m)^\s*selected_item_color\s*[=:]\s*"(#[0-9a-fA-F]{6})"', text
+            )
+            item_text = re.search(
+                r'(?m)^\s*item_color\s*[=:]\s*"(#[0-9a-fA-F]{6})"', text
+            )
+            pixmap = re.search(
+                r'(?m)^\s*selected_item_pixmap_style\s*[=:]\s*"([^"]*)"', text
+            )
+            image = re.search(
+                r'(?m)^\s*desktop-image\s*[=:]\s*"([^"]+)"', text
+            )
             result["color"] = color.group(1).upper() if color else None
             result["accent"] = accent.group(1).upper() if accent else None
+            result["text"] = item_text.group(1).upper() if item_text else None
+            result["underline"] = bool(pixmap and "underline" in pixmap.group(1))
             result["image"] = image.group(1) if image else None
         return result
 

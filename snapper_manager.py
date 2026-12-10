@@ -422,20 +422,46 @@ _HEADER_ALIASES = {
 }
 
 
+# Snapper usa bordes ASCII ('|') o Unicode ('│', '┼', '─') según la configuración
+# regional y la versión. Hay que aceptar ambos: si solo se reconoce '|', la app
+# devuelve listas vacías en sistemas que dibujan la tabla con Unicode.
+_TABLE_SEPARATOR = re.compile(r"[|│]")
+_TABLE_BORDER_CHARS = " \t-+|│┼─┌┐└┘├┤┬┴"
+
+
+def _is_table_separator(line):
+    """True para líneas tipo '----+----' o '───┼───' (solo bordes y espacios)."""
+    stripped = line.strip()
+    return bool(stripped) and not stripped.strip(_TABLE_BORDER_CHARS)
+
+
 def parse_table(text):
     """Convierte la salida tabular de snapper ('a | b | c') en una lista de diccionarios.
 
     Las claves son las cabeceras en inglés ('#', 'type', 'pre #', 'date', ...),
     también cuando Snapper está configurado en español u otro idioma.
-    Las líneas de separación ('----+----') no contienen '|' y se ignoran.
+    Acepta los bordes ASCII ('|') y Unicode ('│') que emite Snapper.
+    Las líneas de separación ('----+----', '───┼───') se ignoran.
     """
-    lines = [line for line in text.splitlines() if "|" in line]
+    lines = [
+        line for line in text.splitlines()
+        if _TABLE_SEPARATOR.search(line) and not _is_table_separator(line)
+    ]
     if not lines:
         return []
-    header = [_normalize_header(h) for h in lines[0].split("|")]
+    header = [_normalize_header(h) for h in _TABLE_SEPARATOR.split(lines[0])]
+    # Algunas tablas dibujan un borde exterior ('│ a │ b │'); quita esas columnas.
+    drop_first = bool(header) and header[0] == ""
+    if drop_first:
+        header = header[1:]
+    while header and header[-1] == "":
+        header = header[:-1]
     rows = []
     for line in lines[1:]:
-        cells = [c.strip() for c in line.split("|")]
+        cells = [c.strip() for c in _TABLE_SEPARATOR.split(line)]
+        if drop_first and cells:
+            cells = cells[1:]
+        cells = cells[: len(header)]
         cells += [""] * (len(header) - len(cells))
         rows.append(dict(zip(header, cells)))
     return rows
