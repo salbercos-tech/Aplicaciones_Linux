@@ -21,6 +21,10 @@ Cómo funciona:
     AppImage, script, binario local, enlace o entrada de menú.
   * Para obtener permisos de administrador se usa `pkexec`, que muestra
     la ventana de autenticación del sistema (polkit).
+  * Al desinstalar Flatpak y Snap se puede eliminar también lo que dejan
+    atrás: datos de usuario (~/.var/app y ~/snap), overrides, permisos
+    dinámicos y restos del sistema. En Snap se usa `--purge` para no guardar
+    una instantánea; así la desinstalación no deja residuos.
   * La limpieza, sin permisos de administrador, solo elimina archivos
     regulares de ~/.cache que tengan más de siete días y muestra el tamaño
     aproximado liberado. También puede retirar accesos .desktop del usuario
@@ -703,7 +707,8 @@ def binary_from_exec(exec_line: str) -> Optional[str]:
             continue
         if token.startswith("-"):
             continue
-        if token in GENERIC_EXECUTABLES:
+        base = os.path.basename(token)
+        if base in GENERIC_EXECUTABLES or re.fullmatch(r"python(\d+(\.\d+)?)?", base):
             return None
         candidate = token if os.path.isabs(token) else shutil.which(token)
         if not candidate:
@@ -839,7 +844,16 @@ def local_deletion_targets(entry) -> list:
     toca nada del sistema ni de otro usuario. Si el programa es un enlace,
     se borra el enlace, no su destino.
     """
-    if entry.source != "local" or not entry.local_target:
+    if entry.source != "local":
+        return []
+
+    if not entry.local_target:
+        desktop = os.path.abspath(entry.path)
+        user_apps = os.path.abspath(
+            os.path.expanduser("~/.local/share/applications")
+        )
+        if _is_inside(desktop, user_apps) and os.path.lexists(desktop):
+            return [desktop]
         return []
 
     home = os.path.expanduser("~")
@@ -895,6 +909,69 @@ def local_deletion_targets(entry) -> list:
     return unique
 
 
+def _detect_flatpak_or_snap_from_exec(entry: AppEntry) -> Optional[tuple]:
+    """Detecta si una entrada .desktop (p. ej. editada en ~/.local/share/applications)
+    lanza una aplicación Flatpak o Snap. Devuelve (source, package, scope) o None."""
+    if not entry.exec_line:
+        return None
+    try:
+        tokens = shlex.split(entry.exec_line)
+    except ValueError:
+        tokens = entry.exec_line.split()
+    if not tokens:
+        return None
+
+    # Saltar `env VAR=val ...` si aparece al principio.
+    idx = 0
+    if os.path.basename(tokens[0]) == "env":
+        idx = 1
+        while idx < len(tokens) and "=" in tokens[idx] and not tokens[idx].startswith("-"):
+            idx += 1
+    if idx >= len(tokens):
+        return None
+
+    cmd = os.path.basename(tokens[idx])
+    rest = tokens[idx + 1 :]
+
+    if cmd == "flatpak" and "run" in rest:
+        run_idx = rest.index("run")
+        app_id = None
+        for arg in rest[run_idx + 1 :]:
+            if arg.startswith("-"):
+                continue
+            if _valid_flatpak_id(arg):
+                app_id = arg
+            break
+        if not app_id and entry.desktop_id.endswith(".desktop"):
+            candidate = entry.desktop_id[: -len(".desktop")]
+            if _valid_flatpak_id(candidate):
+                app_id = candidate
+        if app_id:
+            user_desktop = os.path.expanduser(
+                f"~/.local/share/flatpak/exports/share/applications/{app_id}.desktop"
+            )
+            scope = "user" if os.path.exists(user_desktop) else "system"
+            return ("flatpak", app_id, scope)
+
+    if cmd == "snap" and "run" in rest:
+        run_idx = rest.index("run")
+        for arg in rest[run_idx + 1 :]:
+            if arg.startswith("-"):
+                continue
+            snap_name = arg.split(".", 1)[0]
+            if _valid_snap_name(snap_name):
+                return ("snap", snap_name, "system")
+            break
+
+    if tokens[idx].startswith("/snap/bin/"):
+        snap_bin = os.path.basename(tokens[idx])
+        snap_name = snap_bin.split(".", 1)[0]
+        if _valid_snap_name(snap_name):
+            return ("snap", snap_name, "system")
+
+    return None
+
+
 def resolve_packages(entries: list) -> None:
     """Completa `package`/`source`/`scope` de cada entrada."""
     candidate_paths = [
@@ -923,6 +1000,11 @@ def resolve_packages(entries: list) -> None:
             # Los .desktop de Snap se llaman <snap>_<app>.desktop
             entry.package = entry.desktop_id.split("_", 1)[0]
             entry.scope = "system"
+            continue
+
+        detected = _detect_flatpak_or_snap_from_exec(entry)
+        if detected is not None:
+            entry.source, entry.package, entry.scope = detected
             continue
 
         package = owners.get(entry.path)
@@ -1200,8 +1282,372 @@ def describe_return_code(code: int) -> str:
     return f"con errores (código {code})"
 
 
-def build_jobs(selected: list, clean_deps: bool) -> list:
-    """Agrupa las apps seleccionadas en comandos de desinstalación."""
+_FLATPAK_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_SNAP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+
+
+def _valid_flatpak_id(app_id: str) -> bool:
+    return bool(app_id and app_id not in (".", "..") and _FLATPAK_ID_RE.match(app_id))
+
+
+def _valid_snap_name(name: str) -> bool:
+    return bool(name and name not in (".", "..") and _SNAP_NAME_RE.match(name))
+
+
+def _flatpak_installed_apps(scope: str) -> Optional[set]:
+    """IDs de apps Flatpak instaladas en el ámbito indicado, o None si falla."""
+    environment = os.environ.copy()
+    environment["LC_ALL"] = "C"
+    flag = "--user" if scope == "user" else "--system"
+    try:
+        proc = subprocess.run(
+            ["flatpak", "list", "--app", "--columns=application", flag],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=environment,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    return {line.strip() for line in proc.stdout.splitlines() if line.strip()}
+
+
+def _snap_installed_names() -> Optional[set]:
+    """Nombres de snaps instalados, o None si no se puede comprobar."""
+    environment = os.environ.copy()
+    environment["LC_ALL"] = "C"
+    try:
+        proc = subprocess.run(
+            ["snap", "list"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=environment,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    output = f"{proc.stdout}\n{proc.stderr}"
+    if proc.returncode != 0:
+        if "no snaps" in output.casefold():
+            return set()
+        return None
+    names = set()
+    for line in proc.stdout.splitlines()[1:]:
+        parts = line.split()
+        if parts and not line.casefold().startswith("no snaps"):
+            names.add(parts[0])
+    return names
+
+
+def _remove_user_path(root: str, target: str) -> tuple:
+    """Elimina una ruta propiedad del usuario sin salir de `root`.
+
+    Devuelve (correcto, error). Si la ruta no existe se considera correcto.
+    No sigue enlaces simbólicos y exige que la carpeta raíz sea del usuario.
+    """
+    root = os.path.abspath(root)
+    target = os.path.abspath(target)
+    if target == root or not _is_within(target, root):
+        return False, f"ruta fuera de {root}"
+    try:
+        root_info = os.lstat(root)
+    except FileNotFoundError:
+        return True, None
+    except OSError as exc:
+        return False, f"{root}: {exc}"
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.getuid():
+        return False, f"carpeta no segura: {root}"
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        return True, None
+    except OSError as exc:
+        return False, f"{target}: {exc}"
+
+    if stat.S_ISDIR(info.st_mode) and not stat.S_ISLNK(info.st_mode):
+        if info.st_uid != os.getuid():
+            return False, f"no pertenece al usuario: {target}"
+        try:
+            shutil.rmtree(target)
+        except OSError as exc:
+            return False, f"{target}: {exc}"
+    else:
+        if info.st_uid != os.getuid():
+            return False, f"no pertenece al usuario: {target}"
+        try:
+            os.unlink(target)
+        except OSError as exc:
+            return False, f"{target}: {exc}"
+
+    if os.path.lexists(target):
+        return False, f"sigue existiendo: {target}"
+    return True, None
+
+
+def _remove_privileged_paths(paths: list, recursive: bool, emit, cancelled) -> int:
+    if not paths:
+        return 0
+    command = ["rm", "-rf" if recursive else "-f", "--"] + paths
+    command = privileged(command)
+    if command is None:
+        emit("Falta pkexec para borrar residuos del sistema.\n")
+        return 127
+    return run_command(command, emit, cancelled)
+
+
+def _reset_flatpak_permissions(app_id: str, emit) -> list:
+    """Borra los permisos dinámicos del usuario asociados a una app Flatpak."""
+    environment = os.environ.copy()
+    environment["LC_ALL"] = "C"
+    errors = []
+    try:
+        proc = subprocess.run(
+            ["flatpak", "permission-show", app_id],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=environment,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [f"no se pudieron consultar los permisos de {app_id}: {exc}"]
+    if proc.returncode != 0:
+        return [f"no se pudieron consultar los permisos de {app_id}"]
+
+    for line in proc.stdout.splitlines():
+        columns = line.split("\t") if "\t" in line else line.split()
+        if len(columns) < 3 or columns[2] != app_id:
+            continue
+        table, permission_id = columns[0], columns[1]
+        try:
+            result = subprocess.run(
+                ["flatpak", "permission-remove", table, permission_id, app_id],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env=environment,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            errors.append(f"{table}/{permission_id}: {exc}")
+            continue
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip().splitlines()
+            errors.append(
+                f"{table}/{permission_id}: "
+                f"{detail[-1] if detail else 'error al eliminar'}"
+            )
+        else:
+            emit(f"Permiso dinámico eliminado: {table} · {permission_id}\n")
+    return errors
+
+
+def _remove_user_desktop_overrides(targets: set, kind: str, emit) -> int:
+    """Elimina accesos .desktop del usuario en ~/.local/share/applications
+    que correspondan a apps Flatpak o Snap ya desinstaladas."""
+    user_apps_dir = os.path.expanduser("~/.local/share/applications")
+    if not os.path.isdir(user_apps_dir):
+        return 0
+    problems = 0
+    try:
+        names = sorted(os.listdir(user_apps_dir))
+    except OSError:
+        return 0
+    for filename in names:
+        if not filename.endswith(".desktop"):
+            continue
+        full_path = os.path.join(user_apps_dir, filename)
+        if not os.path.lexists(full_path):
+            continue
+        matched = False
+        if kind == "flatpak":
+            stem = filename[: -len(".desktop")]
+            if stem in targets:
+                matched = True
+        elif kind == "snap":
+            snap_prefix = filename.split("_", 1)[0]
+            if snap_prefix in targets:
+                matched = True
+        if not matched:
+            entry = parse_desktop_file(full_path)
+            if entry is not None:
+                detected = _detect_flatpak_or_snap_from_exec(entry)
+                if detected is not None and detected[0] == kind and detected[1] in targets:
+                    matched = True
+        if matched:
+            ok, error = _remove_user_path(user_apps_dir, full_path)
+            if ok:
+                emit(f"Acceso .desktop de usuario eliminado: {full_path}\n")
+            else:
+                emit(f"No se pudo borrar el acceso {full_path}: {error}\n")
+                problems += 1
+    return problems
+
+
+def cleanup_flatpak_residues(app_ids: list, scope: str, emit, cancelled) -> int:
+    """Limpia datos, overrides y permisos de apps Flatpak ya desinstaladas."""
+    installed = _flatpak_installed_apps(scope)
+    if installed is None:
+        emit(
+            "No se pudo comprobar qué aplicaciones Flatpak siguen instaladas; "
+            "no se borrarán datos para evitar daños.\n"
+        )
+        return 1
+
+    home = os.path.expanduser("~")
+    data_root = os.path.join(home, ".var", "app")
+    override_root = os.path.join(home, ".local", "share", "flatpak", "overrides")
+    system_overrides = []
+    problems = 0
+
+    for app_id in sorted(set(app_ids)):
+        if cancelled():
+            return -1
+        if not _valid_flatpak_id(app_id):
+            emit(f"ID de Flatpak no válido; se omite su limpieza: {app_id}\n")
+            problems += 1
+            continue
+        if app_id in installed:
+            emit(
+                f"{app_id} sigue instalada; se conservan sus datos y residuos.\n"
+            )
+            problems += 1
+            continue
+
+        data_path = os.path.join(data_root, app_id)
+        if os.path.lexists(data_path):
+            ok, error = _remove_user_path(data_root, data_path)
+            if ok:
+                emit(f"Datos de usuario eliminados: {data_path}\n")
+            else:
+                emit(f"No se pudieron borrar los datos de {app_id}: {error}\n")
+                problems += 1
+
+        override_path = os.path.join(override_root, app_id)
+        if os.path.lexists(override_path):
+            ok, error = _remove_user_path(override_root, override_path)
+            if ok:
+                emit(f"Override de usuario eliminado: {override_path}\n")
+            else:
+                emit(f"No se pudo borrar el override de {app_id}: {error}\n")
+                problems += 1
+
+        for error in _reset_flatpak_permissions(app_id, emit):
+            emit(f"No se pudo limpiar un permiso de {app_id}: {error}\n")
+            problems += 1
+
+        if scope == "system":
+            system_override = os.path.join(
+                "/var/lib/flatpak/overrides", app_id
+            )
+            if os.path.lexists(system_override):
+                system_overrides.append(system_override)
+
+    if system_overrides and not cancelled():
+        code = _remove_privileged_paths(
+            system_overrides, False, emit, cancelled
+        )
+        if code == -1:
+            return -1
+        if code != 0:
+            emit("No se pudieron eliminar los overrides del sistema.\n")
+            problems += 1
+        else:
+            for path in system_overrides:
+                emit(f"Override del sistema eliminado: {path}\n")
+
+    cleaned_ids = {
+        app_id for app_id in set(app_ids)
+        if _valid_flatpak_id(app_id) and app_id not in installed
+    }
+    if cleaned_ids and not cancelled():
+        problems += _remove_user_desktop_overrides(cleaned_ids, "flatpak", emit)
+
+    if problems:
+        emit(
+            f"Limpieza de residuos Flatpak terminada con {problems} incidencia(s).\n"
+        )
+        return 1
+    emit("Residuos Flatpak eliminados y verificados.\n")
+    return 0
+
+
+def cleanup_snap_residues(snaps: list, emit, cancelled) -> int:
+    """Borra restos de datos de usuario y del sistema de snaps ya eliminados."""
+    installed = _snap_installed_names()
+    if installed is None:
+        emit(
+            "No se pudo comprobar qué snaps siguen instalados; no se borrarán "
+            "datos para evitar daños.\n"
+        )
+        return 1
+
+    home_snap_root = os.path.join(os.path.expanduser("~"), "snap")
+    system_paths = []
+    problems = 0
+
+    for name in sorted(set(snaps)):
+        if cancelled():
+            return -1
+        if not _valid_snap_name(name):
+            emit(f"Nombre de Snap no válido; se omite su limpieza: {name}\n")
+            problems += 1
+            continue
+        if name in installed:
+            emit(f"{name} sigue instalado; se conservan sus datos y residuos.\n")
+            problems += 1
+            continue
+
+        user_path = os.path.join(home_snap_root, name)
+        if os.path.lexists(user_path):
+            ok, error = _remove_user_path(home_snap_root, user_path)
+            if ok:
+                emit(f"Datos de usuario del snap eliminados: {user_path}\n")
+            else:
+                emit(f"No se pudieron borrar los datos de {name}: {error}\n")
+                problems += 1
+
+        system_path = os.path.join("/var/snap", name)
+        if os.path.lexists(system_path):
+            system_paths.append(system_path)
+
+    if system_paths and not cancelled():
+        code = _remove_privileged_paths(system_paths, True, emit, cancelled)
+        if code == -1:
+            return -1
+        if code != 0:
+            emit("No se pudieron eliminar los restos del sistema de Snap.\n")
+            problems += 1
+        else:
+            for path in system_paths:
+                if os.path.lexists(path):
+                    emit(f"El resto del sistema sigue existiendo: {path}\n")
+                    problems += 1
+                else:
+                    emit(f"Restos del sistema eliminados: {path}\n")
+
+    cleaned_snaps = {
+        name for name in set(snaps)
+        if _valid_snap_name(name) and name not in installed
+    }
+    if cleaned_snaps and not cancelled():
+        problems += _remove_user_desktop_overrides(cleaned_snaps, "snap", emit)
+
+    if problems:
+        emit(
+            f"Limpieza de residuos Snap terminada con {problems} incidencia(s).\n"
+        )
+        return 1
+    emit("Residuos Snap eliminados y verificados.\n")
+    return 0
+
+
+def build_jobs(selected: list, clean_deps: bool, remove_residues: bool = True) -> list:
+    """Agrupa las apps seleccionadas en comandos de desinstalación.
+
+    Cada trabajo es (título, comando, limpieza). La limpieza es una función
+    opcional que solo se ejecuta si el comando termina correctamente.
+    """
     system_packages = sorted(
         {entry.package for entry in selected if entry.source == "system" and entry.package}
     )
@@ -1231,20 +1677,60 @@ def build_jobs(selected: list, clean_deps: bool) -> list:
             (
                 f"Paquetes del sistema ({BACKEND.label}, {len(system_packages)})",
                 privileged(command),
+                None,
             )
         )
     if flatpak_system:
+        installed_sys = _flatpak_installed_apps("system")
+        to_uninstall = (
+            [i for i in flatpak_system if i in installed_sys]
+            if installed_sys is not None
+            else list(flatpak_system)
+        )
+        command = (
+            privileged(["flatpak", "uninstall", "-y", "--system"] + to_uninstall)
+            if to_uninstall
+            else ["true"]
+        )
+        after = None
+        if remove_residues and command is not None:
+            ids = list(flatpak_system)
+            after = lambda emit, cancelled, ids=ids: cleanup_flatpak_residues(
+                ids, "system", emit, cancelled
+            )
         jobs.append(
             (
                 f"Flatpak del sistema ({len(flatpak_system)})",
-                privileged(["flatpak", "uninstall", "-y", "--system"] + flatpak_system),
+                command,
+                after,
             )
         )
     if flatpak_user:
+        installed_usr = _flatpak_installed_apps("user")
+        to_uninstall = (
+            [i for i in flatpak_user if i in installed_usr]
+            if installed_usr is not None
+            else list(flatpak_user)
+        )
+        if to_uninstall:
+            command = ["flatpak", "uninstall", "-y", "--user"]
+            if remove_residues:
+                # flatpak elimina ~/.var/app/<id> y resetea permisos como usuario.
+                command.append("--delete-data")
+            command += to_uninstall
+        else:
+            command = ["true"]
+        after = None
+        if remove_residues:
+            ids = list(flatpak_user)
+            after = lambda emit, cancelled, ids=ids: cleanup_flatpak_residues(
+                ids, "user", emit, cancelled
+            )
         jobs.append(
             (
                 f"Flatpak del usuario ({len(flatpak_user)})",
-                ["flatpak", "uninstall", "-y", "--user"] + flatpak_user,
+                command,
+                after,
             )
         )
     if clean_deps and flatpak_system:
@@ -1253,6 +1739,7 @@ def build_jobs(selected: list, clean_deps: bool) -> list:
             (
                 "Runtimes Flatpak sin usar (sistema)",
                 privileged(["flatpak", "uninstall", "-y", "--unused", "--system"]),
+                None,
             )
         )
     if clean_deps and flatpak_user:
@@ -1260,11 +1747,27 @@ def build_jobs(selected: list, clean_deps: bool) -> list:
             (
                 "Runtimes Flatpak sin usar (usuario)",
                 ["flatpak", "uninstall", "-y", "--unused", "--user"],
+                None,
             )
         )
     if snaps:
+        command = ["snap", "remove"]
+        if remove_residues:
+            # Sin --purge, snapd guarda una instantánea y datos residuales.
+            command.append("--purge")
+        command += snaps
+        after = None
+        if remove_residues:
+            names = list(snaps)
+            after = lambda emit, cancelled, names=names: cleanup_snap_residues(
+                names, emit, cancelled
+            )
         jobs.append(
-            (f"Snap ({len(snaps)})", privileged(["snap", "remove"] + snaps))
+            (
+                f"Snap ({len(snaps)})",
+                privileged(command),
+                after,
+            )
         )
     if local_files:
         # Archivos propios del usuario: no hace falta elevación.
@@ -1272,6 +1775,7 @@ def build_jobs(selected: list, clean_deps: bool) -> list:
             (
                 f"Archivos locales ({len(local_files)})",
                 ["rm", "-f", "--"] + local_files,
+                None,
             )
         )
     return jobs
@@ -1661,8 +2165,15 @@ class UninstallerWindow(QMainWindow):
                     )
             else:
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsUserCheckable)
+                item.setText(2, "Error · Sin desinstalador")
                 item.setForeground(1, QColor("gray"))
-                item.setForeground(2, QColor("gray"))
+                item.setForeground(2, QColor("#d9534f"))
+                item.setToolTip(
+                    0,
+                    f"{entry.name}\n{entry.detail}\n"
+                    "Error: no se localizó su paquete ni archivos locales borrables.\n"
+                    "Usa «Limpiar» para eliminar residuos huérfanos o accesos rotos.",
+                )
             self.tree.addTopLevelItem(item)
         self._populating = False
 
@@ -1806,9 +2317,10 @@ class UninstallerWindow(QMainWindow):
             plan.deleteLater()
             return
         clean_deps = plan.clean_deps
+        remove_residues = plan.remove_residues
         plan.deleteLater()
 
-        jobs = build_jobs(selected, clean_deps)
+        jobs = build_jobs(selected, clean_deps, remove_residues)
         if not jobs:
             QMessageBox.information(
                 self,
@@ -1817,7 +2329,7 @@ class UninstallerWindow(QMainWindow):
                 "paquete instalado ni tienen archivos locales que borrar.",
             )
             return
-        if any(command is None for _title, command in jobs):
+        if any(job[1] is None for job in jobs):
             QMessageBox.critical(
                 self,
                 "Falta pkexec",
@@ -1859,6 +2371,7 @@ class PlanDialog(QDialog):
         self.resize(680, 540)
         self.setModal(True)
         self.clean_deps = False
+        self.remove_residues = True
         self._preview_id = 0
         self._preview_cache = {}
         self._dependency_items = []
@@ -1914,6 +2427,13 @@ class PlanDialog(QDialog):
         )
         self.clean_check.toggled.connect(self._on_clean_toggled)
         layout.addWidget(self.clean_check)
+
+        self.residues_check = QCheckBox(
+            "Quitar también residuos de Flatpak/Snap (requiere pkexec)"
+        )
+        self.residues_check.setChecked(self.remove_residues)
+        self.residues_check.toggled.connect(self._on_residues_toggled)
+        layout.addWidget(self.residues_check)
 
         note_text = ""
         if self.local_entries:
@@ -2039,6 +2559,10 @@ class PlanDialog(QDialog):
 
     def _on_clean_toggled(self, checked):
         self.clean_deps = checked
+        self._refresh_preview()
+
+    def _on_residues_toggled(self, checked):
+        self.remove_residues = checked
         self._refresh_preview()
 
     def _show_flatpak_status(self):
@@ -2246,14 +2770,31 @@ class ProgressDialog(QDialog):
     def _emit_log(self, text: str):
         self._queue.put(("log", text))
 
+    def _run_after(self, title, after):
+        """Ejecuta la limpieza de residuos posterior a una desinstalación."""
+        self._queue.put(("log", f"\n--- Limpieza de residuos: {title} ---\n"))
+        self._queue.put(("status", f"Limpiando residuos: {title}"))
+        try:
+            result = after(self._emit_log, lambda: self.cancelled)
+        except Exception as exc:  # noqa: BLE001
+            self._emit_log(f"No se pudo completar la limpieza: {exc}\n")
+            return 1
+        return 0 if result is None else result
+
     def _work(self):
         results = []
-        for title, command in self.jobs:
+        for job in self.jobs:
             if self.cancelled:
                 break
+            title, command = job[0], job[1]
+            after = job[2] if len(job) > 2 else None
             self._queue.put(("log", f"\n=== {title} ===\n"))
             self._queue.put(("status", f"Desinstalando: {title}"))
             code = run_command(command, self._emit_log, lambda: self.cancelled)
+            if code == 0 and after is not None and not self.cancelled:
+                after_code = self._run_after(title, after)
+                if after_code:
+                    code = after_code
             results.append((title, code))
             if code in (-1, 126, 127):
                 self._queue.put(
@@ -2330,6 +2871,40 @@ class ProgressDialog(QDialog):
         super().closeEvent(event)
 
 
+def find_orphaned_sandbox_residues() -> list:
+    """Busca carpetas de datos en ~/.var/app y ~/snap de apps ya desinstaladas."""
+    residues = []
+    home = os.path.expanduser("~")
+
+    var_app = os.path.join(home, ".var", "app")
+    if os.path.isdir(var_app):
+        sys_apps = _flatpak_installed_apps("system") or set()
+        usr_apps = _flatpak_installed_apps("user") or set()
+        installed_fp = sys_apps | usr_apps
+        if installed_fp or sys_apps is not None:
+            try:
+                for name in sorted(os.listdir(var_app)):
+                    full = os.path.join(var_app, name)
+                    if os.path.isdir(full) and _valid_flatpak_id(name) and name not in installed_fp:
+                        residues.append((f"Residuo Flatpak: {name}", full))
+            except OSError:
+                pass
+
+    snap_dir = os.path.join(home, "snap")
+    if os.path.isdir(snap_dir):
+        installed_snap = _snap_installed_names()
+        if installed_snap is not None:
+            try:
+                for name in sorted(os.listdir(snap_dir)):
+                    full = os.path.join(snap_dir, name)
+                    if os.path.isdir(full) and _valid_snap_name(name) and name not in installed_snap:
+                        residues.append((f"Residuo Snap: {name}", full))
+            except OSError:
+                pass
+
+    return residues
+
+
 class CleanupDialog(QDialog):
     scan_ready = Signal(object, object, object, object)
     clean_done = Signal(object)
@@ -2387,6 +2962,8 @@ class CleanupDialog(QDialog):
     def _scan(self):
         cache_candidates, cache_errors = find_cache_cleanup_candidates()
         launcher_candidates, launcher_errors = find_orphaned_launcher_candidates()
+        sandbox_residues = find_orphaned_sandbox_residues()
+        launcher_candidates = list(launcher_candidates) + sandbox_residues
         self.scan_ready.emit(
             cache_candidates, cache_errors, launcher_candidates, launcher_errors
         )
