@@ -10,7 +10,7 @@ Deja el menú de KDE Plasma organizado de forma inteligente:
   * añade las carpetas "Agentes", "Sistema" y "Utilidades" y submenús
     por temática
   * crea el icono de robot para la categoría Agentes
-  * instala las unidades systemd de usuario (servicio + path)
+  * instala las unidades systemd de usuario (servicio + demonio vigía)
   * las habilita, aplica los cambios y verifica el resultado
 
 Es idempotente: se puede volver a ejecutar sin romper nada.
@@ -37,10 +37,12 @@ XDG_DATA = Path(os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share")
 
 BIN_DIR = HOME / ".local" / "bin"
 HELPER = BIN_DIR / APP
+DAEMON = BIN_DIR / f"{APP}-daemon"
 CONF = XDG_CONFIG / f"{APP}.conf"
 UNIT_DIR = XDG_CONFIG / "systemd" / "user"
 SERVICE = UNIT_DIR / f"{APP}.service"
-PATH_UNIT = UNIT_DIR / f"{APP}.path"
+DAEMON_SERVICE = UNIT_DIR / f"{APP}-daemon.service"
+LEGACY_PATH_UNIT = UNIT_DIR / f"{APP}.path"
 
 MENU_MERGE_DIR = XDG_CONFIG / "menus" / "applications-merged"
 MENU_MERGE = MENU_MERGE_DIR / f"{APP}.menu"
@@ -2259,37 +2261,175 @@ ExecStart=%h/.local/bin/kde-app-categories
 WantedBy=default.target
 """
 
+DAEMON_UNIT = """\
+[Unit]
+Description=Vigila la instalacion de apps y actualiza el menu de KDE
+After=kde-app-categories.service
 
-def path_unit() -> str:
-    """Genera la unidad .path vigilando los directorios que existan."""
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/kde-app-categories-daemon
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+"""
+
+# Demonio ligero sin dependencias externas. Vigila los directorios donde se
+# instalan los .desktop (sistema, usuario y Flatpak), espera a que terminen
+# de escribirse los cambios y lanza el servicio que reorganiza el menu.
+DAEMON_SRC = r'''#!/usr/bin/env python3
+"""Vigila la instalacion de aplicaciones y actualiza el menu de KDE."""
+
+from __future__ import annotations
+
+import os
+import signal
+import subprocess
+import time
+from pathlib import Path
+
+HOME = Path.home()
+SERVICE = "kde-app-categories.service"
+HELPER = HOME / ".local" / "bin" / "kde-app-categories"
+POLL_INTERVAL = 1.0
+DEBOUNCE = 1.5
+
+_running = True
+
+
+def _stop(signum, frame):
+    global _running
+    _running = False
+
+
+def log(message: str) -> None:
+    print(f"[kde-app-categories-daemon] {message}", flush=True)
+
+
+def watched_dirs() -> list[Path]:
+    data_home = Path(
+        os.environ.get("XDG_DATA_HOME") or HOME / ".local" / "share"
+    )
     candidates = [
-        "/usr/share/applications",
-        "/usr/local/share/applications",
-        "/var/lib/flatpak/exports/share/applications",
-        str(HOME / ".local/share/flatpak/exports/share/applications"),
-        "/var/lib/snapd/desktop/applications",
-        str(XDG_DATA / "applications"),
-        str(XDG_CONFIG / "menus"),
+        data_home / "applications",
+        HOME / ".local/share/applications",
+        Path("/usr/share/applications"),
+        Path("/usr/local/share/applications"),
+        Path("/var/lib/flatpak/exports/share/applications"),
+        HOME / ".local/share/flatpak/exports/share/applications",
+        Path("/var/lib/snapd/desktop/applications"),
     ]
-    dirs = [d for d in candidates if Path(d).is_dir()]
-    dest = str(XDG_DATA / "applications")
-    if dest not in dirs:
-        dirs.append(dest)
-    lines = [
-        "[Unit]",
-        "Description=Vigila los .desktop del sistema para normalizar categorias (KDE)",
-        "",
-        "[Path]",
-    ]
-    lines += [f"PathChanged={d}" for d in dirs]
-    lines += [
-        "Unit=kde-app-categories.service",
-        "",
-        "[Install]",
-        "WantedBy=default.target",
-        "",
-    ]
-    return "\n".join(lines)
+    for base in os.environ.get("XDG_DATA_DIRS", "").split(":"):
+        if base:
+            candidates.append(Path(base) / "applications")
+
+    result: list[Path] = []
+    seen: set[str] = set()
+    for path in candidates:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if path.is_dir():
+                result.append(path)
+        except OSError:
+            continue
+    return result
+
+
+def snapshot() -> tuple[tuple[str, tuple[tuple[str, int, int], ...]], ...]:
+    state = []
+    for directory in watched_dirs():
+        entries = []
+        try:
+            with os.scandir(directory) as scan:
+                for entry in scan:
+                    if not entry.name.endswith(".desktop"):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=True)
+                    except OSError:
+                        continue
+                    entries.append(
+                        (entry.name, info.st_mtime_ns, info.st_size)
+                    )
+        except OSError:
+            continue
+        entries.sort()
+        state.append((str(directory), tuple(entries)))
+    return tuple(sorted(state))
+
+
+def apply_changes() -> None:
+    try:
+        proc = subprocess.run(
+            ["systemctl", "--user", "start", SERVICE],
+            text=True,
+            capture_output=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"no se pudo lanzar {SERVICE}: {exc}")
+        proc = None
+
+    if proc is not None and proc.returncode == 0:
+        log("aplicaciones cambiadas: menu actualizado")
+        return
+
+    if proc is not None:
+        detail = (proc.stderr or proc.stdout).strip()
+        log(f"{SERVICE} fallo: {detail}")
+    if HELPER.is_file():
+        try:
+            fallback = subprocess.run(
+                [str(HELPER)],
+                text=True,
+                capture_output=True,
+                timeout=120,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            log(f"tampoco se pudo ejecutar el helper: {exc}")
+            return
+        if fallback.returncode == 0:
+            log("aplicaciones cambiadas: menu actualizado (helper directo)")
+        else:
+            detail = (fallback.stderr or fallback.stdout).strip()
+            log(f"el helper fallo: {detail}")
+
+
+def main() -> int:
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+
+    baseline = snapshot()
+    dirs = ", ".join(str(path) for path in watched_dirs())
+    log(f"demonio iniciado; vigilando: {dirs or '(sin directorios)'}")
+
+    pending = None
+    changed_at = 0.0
+    while _running:
+        current = snapshot()
+        if current == baseline:
+            pending = None
+        elif current != pending:
+            pending = current
+            changed_at = time.monotonic()
+        elif time.monotonic() - changed_at >= DEBOUNCE:
+            apply_changes()
+            baseline = snapshot()
+            pending = None
+        time.sleep(POLL_INTERVAL)
+
+    log("demonio detenido")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+'''
 
 
 # ---------------------------------------------------------------------------
@@ -2385,6 +2525,10 @@ def verify() -> list[str]:
 
     if not HELPER.is_file():
         problems.append(f"no se instaló el helper: {HELPER}")
+    if not DAEMON.is_file():
+        problems.append(f"no se instaló el demonio vigía: {DAEMON}")
+    if not DAEMON_SERVICE.is_file():
+        problems.append(f"no se creó la unidad del demonio: {DAEMON_SERVICE}")
     if not MENU_MERGE.is_file():
         problems.append(f"no se generó el menú: {MENU_MERGE}")
     if not AGENT_ICON.is_file():
@@ -2428,11 +2572,16 @@ def install() -> int:
         print("    Vuelve a lanzarlo con tu usuario normal.")
         return 1
 
-    # 1. Helper
+    # 1. Helper y demonio vigía
     if write(HELPER, HELPER_SRC, 0o755):
         print(f"[ok] Helper instalado: {HELPER}")
     else:
         print(f"[ok] Helper ya estaba al día: {HELPER}")
+
+    if write(DAEMON, DAEMON_SRC, 0o755):
+        print(f"[ok] Demonio vigía instalado: {DAEMON}")
+    else:
+        print(f"[ok] Demonio vigía ya estaba al día: {DAEMON}")
 
     # 2. Configuración (nunca se pisa la del usuario)
     if CONF.exists():
@@ -2447,18 +2596,33 @@ def install() -> int:
     # 3. Unidades systemd de usuario
     MENU_MERGE_DIR.mkdir(parents=True, exist_ok=True)
     (XDG_DATA / "applications").mkdir(parents=True, exist_ok=True)
+
+    # Retirar el antiguo vigilante .path: el demonio persistente lo sustituye.
+    legacy_path = LEGACY_PATH_UNIT.exists()
+    if legacy_path and user_systemd_available():
+        run(["systemctl", "--user", "disable", "--now",
+             LEGACY_PATH_UNIT.name], check=False)
+    if legacy_path:
+        LEGACY_PATH_UNIT.unlink()
+        print(f"[ok] Vigilante .path antiguo retirado: {LEGACY_PATH_UNIT.name}")
+
     write(SERVICE, SERVICE_UNIT)
-    write(PATH_UNIT, path_unit())
-    print(f"[ok] Unidades systemd: {SERVICE.name}, {PATH_UNIT.name}")
+    write(DAEMON_SERVICE, DAEMON_UNIT)
+    print(f"[ok] Unidades systemd: {SERVICE.name}, {DAEMON_SERVICE.name}")
 
     # 4. Activar y aplicar ahora
     if user_systemd_available():
         try:
             run(["systemctl", "--user", "daemon-reload"])
+            if legacy_path:
+                run(["systemctl", "--user", "stop",
+                     LEGACY_PATH_UNIT.name], check=False)
             run(["systemctl", "--user", "enable", SERVICE.name])
-            run(["systemctl", "--user", "enable", "--now", PATH_UNIT.name])
+            # Aplicar una vez de forma síncrona antes de arrancar el demonio.
             run(["systemctl", "--user", "restart", SERVICE.name])
-            print("[ok] Servicio y vigilancia habilitados y aplicados")
+            run(["systemctl", "--user", "enable", DAEMON_SERVICE.name])
+            run(["systemctl", "--user", "restart", DAEMON_SERVICE.name])
+            print("[ok] Servicio y demonio vigía habilitados y aplicados")
         except RuntimeError as exc:
             print(f"[!] No se pudieron habilitar las unidades: {exc}")
             print("    Se aplica ahora manualmente; tras reiniciar sesión")
@@ -2478,7 +2642,7 @@ def install() -> int:
         for item in problems:
             print(f"    - {item}")
     else:
-        print("[ok] Verificado: helper, menú, icono y overrides del .conf.")
+        print("[ok] Verificado: helper, demonio, menú, icono y overrides del .conf.")
 
     # 5b. Comprobar que ninguna app quede en varias carpetas
     audit = run([str(HELPER), "--audit"], check=False)
@@ -2514,7 +2678,7 @@ Listo. El menú de KDE queda organizado así:
 
 A partir de ahora:
   - al iniciar sesión se re-aplica solo (unidad .service)
-  - al instalar/actualizar apps se re-aplica solo (unidad .path)
+  - al instalar/actualizar apps se re-aplica solo (demonio vigía)
   - para revisar la clasificación: `kde-app-categories --list`
   - para ver el catálogo:          `kde-app-categories --catalog`
   - para detectar duplicados:      `kde-app-categories --audit`
@@ -2559,6 +2723,24 @@ def _display_available() -> bool:
 
 def _create_gui_window(app):
     QtCore, QtGui, QtWidgets = _load_qt()
+
+    # Texto secundario legible tanto en temas claros como oscuros: mezcla el
+    # color de texto de la paleta con el fondo en vez de usar palette(mid),
+    # que en modo oscuro queda demasiado apagado.
+    palette = app.palette()
+    text_color = palette.color(QtGui.QPalette.ColorRole.WindowText)
+    bg_color = palette.color(QtGui.QPalette.ColorRole.Window)
+
+    def blend(fg, bg, ratio):
+        r = round(fg.red() * ratio + bg.red() * (1 - ratio))
+        g = round(fg.green() * ratio + bg.green() * (1 - ratio))
+        b = round(fg.blue() * ratio + bg.blue() * (1 - ratio))
+        return QtGui.QColor(r, g, b)
+
+    muted = blend(text_color, bg_color, 0.72)
+    muted_css = f"color: rgb({muted.red()}, {muted.green()}, {muted.blue()});"
+    dark = bg_color.lightness() < 128
+    error_color = "#ff7b80" if dark else "#c62828"
 
     class Spinner(QtWidgets.QWidget):
         """Indicador circular animado."""
@@ -2678,7 +2860,7 @@ def _create_gui_window(app):
                 "Organiza las aplicaciones instaladas en el menú de "
                 "KDE Plasma.")
             subtitle.setWordWrap(True)
-            subtitle.setStyleSheet("color: palette(mid);")
+            subtitle.setStyleSheet(muted_css)
             root.addWidget(subtitle)
 
             status_row = QtWidgets.QHBoxLayout()
@@ -2701,7 +2883,7 @@ def _create_gui_window(app):
             self.status_label = QtWidgets.QLabel(
                 "Pulsa «Iniciar» para aplicar los cambios.")
             self.status_label.setWordWrap(True)
-            self.status_label.setStyleSheet("color: palette(mid);")
+            self.status_label.setStyleSheet(muted_css)
             status_row.addWidget(self.status_label, 1)
             root.addLayout(status_row)
 
@@ -2823,7 +3005,7 @@ def _create_gui_window(app):
                 self.status_label.setText(
                     "No se pudieron aplicar los cambios")
                 self.status_label.setStyleSheet(
-                    "font-weight: 600; color: #e5484d;")
+                    f"font-weight: 600; color: {error_color};")
                 details = "".join(self._output).strip()
                 if not details:
                     details = f"El proceso terminó con código {self._exit_code}."
