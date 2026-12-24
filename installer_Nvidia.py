@@ -99,7 +99,11 @@ def run(cmd, env=None, timeout=None):
 
 
 def apt_env():
-    env = _env()
+    # APT traduce etiquetas como «Candidate:» / «Installed:» si el locale no
+    # es C. El código que interpreta su salida (apt-cache policy, etc.) debe
+    # ejecutarse siempre en inglés para no confundir «Candidato:» con ausencia
+    # de paquete.
+    env = _env(lang_c=True)
     env["DEBIAN_FRONTEND"] = "noninteractive"
     env["APT_LISTCHANGES_FRONTEND"] = "none"
     return env
@@ -267,7 +271,7 @@ def version_item(branch, title, kind, package, version, packages,
 
 # ------------------------------- Debian -----------------------------------
 def apt_candidate(pkg):
-    code, out = run(["apt-cache", "policy", pkg])
+    code, out = run(["apt-cache", "policy", pkg], env=apt_env())
     if code != 0:
         return None
     for line in out.splitlines():
@@ -283,23 +287,25 @@ def apt_has(pkg):
 
 
 def dpkg_installed(pkg):
-    code, out = run(["dpkg-query", "-W", "-f=${Status}", pkg])
+    code, out = run(["dpkg-query", "-W", "-f=${Status}", pkg],
+                    env=_env(lang_c=True))
     return code == 0 and "install ok installed" in out
 
 
 def dpkg_known(pkg):
-    code, out = run(["dpkg-query", "-W", "-f=${Status}", pkg])
+    code, out = run(["dpkg-query", "-W", "-f=${Status}", pkg],
+                    env=_env(lang_c=True))
     return code == 0 and "not-installed" not in out and "config-files" not in out
 
 
 def list_debian():
-    code, out = run(["apt-cache", "pkgnames", "nvidia-"])
+    code, out = run(["apt-cache", "pkgnames", "nvidia-"], env=apt_env())
     names = sorted({n for n in out.split()
                     if re.match(r"^nvidia-(?:tesla-\d+-|legacy-\d+xx-)?driver$",
                                 n)})
     if not names:
         return []
-    code, out = run(["apt-cache", "policy"] + names)
+    code, out = run(["apt-cache", "policy"] + names, env=apt_env())
     cands, cur = {}, None
     for line in out.splitlines():
         if line and not line[0].isspace():
@@ -334,7 +340,7 @@ def packages_for_debian(branch):
         pkgs.append(dkms)
     exact = "linux-headers-%s" % kernel_release()
     pkgs.append(exact)
-    arch = run(["dpkg", "--print-architecture"])[1].strip()
+    arch = run(["dpkg", "--print-architecture"], env=_env(lang_c=True))[1].strip()
     meta = "linux-headers-%s" % arch
     if meta != exact and apt_has(meta):
         pkgs.append(meta)
@@ -862,6 +868,187 @@ def enable_debian_components(stamp):
     return changed
 
 
+LAST_APT_UPDATE = {"code": None, "raw_code": None, "output": "",
+                   "errors": []}
+
+
+def _list_component_gaps(text, components, family):
+    entries = 0
+    missing = set()
+    for line in text.splitlines():
+        if line.startswith((" ", "\t")):
+            continue
+        parsed = _parse_apt_list_line(line)
+        if not parsed:
+            continue
+        kind, uri_index, tokens = parsed
+        if kind != "deb" or len(tokens) <= uri_index + 1:
+            continue
+        uri = tokens[uri_index]
+        suite = tokens[uri_index + 1]
+        if not _is_official_uri(uri, family):
+            continue
+        if family == "debian" and (
+                _is_debian_security_uri(uri)
+                or _is_security_suite(suite)):
+            continue
+        entries += 1
+        present = set(tokens[uri_index + 2:])
+        missing.update(item for item in components if item not in present)
+    return entries, missing
+
+
+def _deb822_component_gaps(text, components, family):
+    entries = 0
+    missing = set()
+    for chunk in re.split(r"(\n[ \t]*\n)", text):
+        if not chunk or re.fullmatch(r"\n[ \t]*\n", chunk):
+            continue
+        fields = _fold_deb822(chunk.splitlines())
+        if not fields:
+            continue
+        keys = {field[0]: field for field in fields}
+        uri_tokens = keys.get("uris", [None, "", 0, 0])[1].split()
+        if not uri_tokens or not all(_is_official_uri(token, family)
+                                     for token in uri_tokens):
+            continue
+        if family == "debian":
+            suites = keys.get("suites", [None, "", 0, 0])[1].split()
+            if any(_is_debian_security_uri(token) for token in uri_tokens) \
+                    or any(_is_security_suite(suite) for suite in suites):
+                continue
+        enabled = keys.get("enabled", [None, "yes", 0, 0])[1]
+        if not _deb822_enabled(enabled):
+            continue
+        types = keys.get("types", [None, "deb", 0, 0])[1].lower().split()
+        if "deb" not in types:
+            continue
+        entries += 1
+        present = set(keys.get("components", [None, "", 0, 0])[1].split())
+        missing.update(item for item in components if item not in present)
+    return entries, missing
+
+
+def debian_component_report():
+    """Estado de solo lectura de los componentes en repos oficiales."""
+    components, is_ubuntu = debian_components_for_distro()
+    family = "ubuntu" if is_ubuntu else "debian"
+    files = []
+    p = "/etc/apt/sources.list"
+    if os.path.isfile(p) and os.path.getsize(p) > 0:
+        files.append(p)
+    d = "/etc/apt/sources.list.d"
+    if os.path.isdir(d):
+        for n in sorted(os.listdir(d)):
+            if n.endswith((".list", ".sources")):
+                files.append(os.path.join(d, n))
+
+    entries = 0
+    missing = set()
+    for path in files:
+        txt = read_text(path)
+        if path.endswith(".sources"):
+            count, gaps = _deb822_component_gaps(txt, components, family)
+        else:
+            count, gaps = _list_component_gaps(txt, components, family)
+        entries += count
+        missing.update(gaps)
+    return {
+        "family": family,
+        "components": components,
+        "files": files,
+        "entries": entries,
+        "missing": [item for item in components if item in missing],
+    }
+
+
+def apt_index_report(components, family):
+    """Comprueba qué índices oficiales de componentes hay en APT."""
+    d = "/var/lib/apt/lists"
+    try:
+        names = os.listdir(d)
+    except OSError:
+        names = []
+    official = []
+    for name in names:
+        if "_Packages" not in name:
+            continue
+        host = name.split("_", 1)[0].lower()
+        if _is_official_uri("http://%s/" % host, family):
+            official.append(name)
+    present = []
+    missing = []
+    for comp in components:
+        needle = "_%s_" % comp
+        if any(needle in name for name in official):
+            present.append(comp)
+        else:
+            missing.append(comp)
+    return {"official_files": official, "present": present,
+            "missing": missing}
+
+
+def _apt_update_error_lines(limit=12):
+    errors = LAST_APT_UPDATE.get("errors") or []
+    result = []
+    for line in errors:
+        if line not in result:
+            result.append(line)
+        if len(result) >= limit:
+            break
+    return result
+
+
+def debian_no_drivers_diagnosis():
+    """Explica por qué Debian/Ubuntu no muestran drivers NVIDIA."""
+    rep = debian_component_report()
+    comps = rep["components"]
+    family = rep["family"]
+    lines = []
+    if rep["entries"] == 0:
+        lines.append("No se encontraron repositorios oficiales activos en "
+                     "/etc/apt/sources.list ni en sources.list.d.")
+    elif rep["missing"]:
+        lines.append("Faltan los componentes «%s» en los repositorios "
+                     "oficiales." % "», «".join(rep["missing"]))
+        lines.append("Pulsa «Preparar repositorios» o añádelos a mano en "
+                     "/etc/apt/sources.list (y sources.list.d).")
+    else:
+        lines.append("Los componentes oficiales ya están activos (%s)."
+                     % ", ".join(comps))
+        idx = apt_index_report(comps, family)
+        code = LAST_APT_UPDATE.get("code")
+        if code not in (None, 0):
+            raw = LAST_APT_UPDATE.get("raw_code")
+            lines.append("«apt-get update» falló (código %s)." % raw)
+            errors = _apt_update_error_lines()
+            if errors:
+                lines.append("Errores relevantes:")
+                lines.extend("  " + e for e in errors)
+            else:
+                lines.append("Ejecuta «sudo apt-get update» para ver el error "
+                             "completo.")
+        elif not idx["official_files"]:
+            lines.append("APT no tiene índices oficiales descargados "
+                         "(/var/lib/apt/lists está vacío).")
+            lines.append("Ejecuta «sudo apt-get update» o pulsa «Preparar "
+                         "repositorios».")
+        elif idx["missing"]:
+            lines.append("Faltan los índices de APT de: «%s»."
+                         % "», «".join(idx["missing"]))
+            lines.append("Ejecuta «sudo apt-get update» o pulsa «Preparar "
+                         "repositorios».")
+        else:
+            lines.append("Los índices de APT existen, pero no ofrecen ningún "
+                         "paquete de driver NVIDIA.")
+            lines.append("Comprueba los repositorios y vuelve a actualizar los "
+                         "índices.")
+    lines.append("Para comprobarlo a mano:")
+    lines.append("  apt-cache pkgnames nvidia-")
+    lines.append("  apt-cache policy nvidia-driver")
+    return lines
+
+
 def _apt_error_urls(output):
     urls = []
     for line in output.splitlines():
@@ -882,19 +1069,38 @@ def _apt_third_party_only_failure(output, family):
 
 def apt_update_report():
     code, out = run(["apt-get", "update"], env=apt_env())
+    errors = []
+    capture_detail = False
     for line in out.splitlines():
         s = line.strip()
         if s.startswith(("E:", "W:", "Err:", "N:", "Ign:")):
             say(line.rstrip())
+            if s.startswith(("E:", "W:", "Err:", "N:")):
+                errors.append(s)
+                capture_detail = s.startswith("Err:")
+            else:
+                capture_detail = False
+        elif capture_detail and line.startswith((" ", "\t")) and s:
+            say(line.rstrip())
+            errors.append(s)
+    effective = code
     if code != 0:
         _, is_ubuntu = debian_components_for_distro()
         family = "ubuntu" if is_ubuntu else "debian"
         if _apt_third_party_only_failure(out, family):
             say("[AVISO] Fallaron algunos repositorios de terceros, pero los "
                 "índices oficiales sí se actualizaron.")
-            return 0
-        say("[AVISO] «apt-get update» terminó con errores (código %d)." % code)
-    return code
+            effective = 0
+        else:
+            say("[AVISO] «apt-get update» terminó con errores (código %d)."
+                % code)
+    LAST_APT_UPDATE.update({
+        "code": effective,
+        "raw_code": code,
+        "output": out,
+        "errors": errors,
+    })
+    return effective
 
 
 def ensure_debian_repos(stamp):
@@ -1462,7 +1668,8 @@ def restore_managed_file(path):
 
 
 def _installed_debian_nvidia():
-    code, out = run(["dpkg-query", "-W", "-f=${Package} ${Status}\n"])
+    code, out = run(["dpkg-query", "-W", "-f=${Package} ${Status}\n"],
+                    env=_env(lang_c=True))
     result = []
     for line in out.splitlines():
         parts = line.split()
@@ -1582,7 +1789,10 @@ def root_prepare_repos():
         for it in items:
             say("  - %s: %s %s" % (it["title"], it["package"], it["version"]))
         sys.exit(0)
-    say("[AVISO] Los repositorios se prepararon, pero no se detectaron drivers.")
+    say("[AVISO] No se detectaron drivers NVIDIA disponibles.")
+    if family == "debian":
+        for line in debian_no_drivers_diagnosis():
+            say(line)
     sys.exit(1)
 
 
@@ -1735,16 +1945,20 @@ def print_check():
     items = list_drivers()
     if not items:
         print("Drivers NVIDIA:  ninguno detectado.")
-        print("Usa «Preparar repositorios» en la aplicación o:")
         if family == "debian":
-            print("  sudo apt update  (con non-free/non-free-firmware activos)")
-        elif family == "fedora":
-            print("  sudo dnf install rpmfusion-free-release "
-                  "rpmfusion-nonfree-release")
-        elif family == "arch":
-            print("  habilita [extra] y [multilib] en /etc/pacman.conf")
-        elif family == "suse":
-            print("  se añadirá el repositorio NVIDIA desde la aplicación")
+            print("Diagnóstico:")
+            for line in debian_no_drivers_diagnosis():
+                print("  " + line)
+            print("También puedes usar «Preparar repositorios» en la aplicación.")
+        else:
+            print("Usa «Preparar repositorios» en la aplicación o:")
+            if family == "fedora":
+                print("  sudo dnf install rpmfusion-free-release "
+                      "rpmfusion-nonfree-release")
+            elif family == "arch":
+                print("  habilita [extra] y [multilib] en /etc/pacman.conf")
+            elif family == "suse":
+                print("  se añadirá el repositorio NVIDIA desde la aplicación")
         return
     print("Drivers NVIDIA disponibles: %d" % len(items))
     for it in items:
@@ -1911,18 +2125,19 @@ def run_gui():
                 self.log_add("[AVISO] No se pudo consultar: %s" % err)
             if not items:
                 family = distro_family()
-                hints = {
-                    "debian": "Faltan los componentes «contrib», «non-free» y "
-                              "«non-free-firmware», o los índices de apt están "
-                              "desactualizados.",
-                    "fedora": "Falta RPM Fusion Free/Nonfree o sus metadatos.",
-                    "arch": "Los drivers están en «extra»; para 32 bits hace "
-                            "falta «multilib».",
-                    "suse": "Falta el repositorio NVIDIA de openSUSE.",
-                }
-                hint = (hints.get(family, "Distribución no soportada.")
-                        + "\n\n¿Quieres preparar los repositorios ahora? Se "
-                          "pedirá tu contraseña.")
+                if family == "debian":
+                    hint = "\n".join(debian_no_drivers_diagnosis())
+                else:
+                    hints = {
+                        "fedora": "Falta RPM Fusion Free/Nonfree o sus "
+                                  "metadatos.",
+                        "arch": "Los drivers están en «extra»; para 32 bits "
+                                "hace falta «multilib».",
+                        "suse": "Falta el repositorio NVIDIA de openSUSE.",
+                    }
+                    hint = hints.get(family, "Distribución no soportada.")
+                hint += ("\n\n¿Quieres preparar los repositorios ahora? Se "
+                         "pedirá tu contraseña.")
                 self.log_add(hint)
                 box = W.QMessageBox(self)
                 box.setWindowTitle("Sin drivers disponibles")
@@ -2072,8 +2287,9 @@ def run_gui():
                 elif code in (126, 127):
                     self.log_add("[AVISO] No se concedieron los permisos.")
                 else:
-                    self.log_add("[AVISO] No se pudieron preparar todos los "
-                                 "repositorios; revisa el registro.")
+                    self.log_add("[AVISO] No se completó la preparación de los "
+                                 "repositorios; revisa el diagnóstico y el "
+                                 "registro.")
                 self.current_op = None
                 self.load()
                 return
