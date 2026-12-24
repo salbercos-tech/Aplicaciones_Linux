@@ -679,6 +679,23 @@ def root_run(values, dry=False):
 # Interfaz grafica (estilo optimizer_distro.py, tema claro/oscuro)
 # ---------------------------------------------------------------------------
 
+def _is_dark_theme(widget):
+    """True si el tema activo tiene un fondo oscuro."""
+    palette = widget.palette()
+    return palette.color(QtGui.QPalette.ColorRole.Window).lightness() < 128
+
+
+def _secondary_text(widget):
+    """Color de texto secundario legible sobre el fondo actual (claro u oscuro)."""
+    palette = widget.palette()
+    text = palette.color(QtGui.QPalette.ColorRole.WindowText)
+    window = palette.color(QtGui.QPalette.ColorRole.Window)
+    r = round(text.red() * 0.72 + window.red() * 0.28)
+    g = round(text.green() * 0.72 + window.green() * 0.28)
+    b = round(text.blue() * 0.72 + window.blue() * 0.28)
+    return QtGui.QColor(r, g, b).name()
+
+
 class StepWidget(QtWidgets.QFrame):
     """Fila de un paso: dot circular + label + estado."""
     def __init__(self, step_id, label, note):
@@ -700,10 +717,12 @@ class StepWidget(QtWidgets.QFrame):
         text_layout.setSpacing(2)
         self.label = QtWidgets.QLabel(f"<b>{label}</b>")
         self.note = QtWidgets.QLabel(note)
-        self.note.setStyleSheet("color: palette(mid); font-size: 11px;")
+        self.note.setStyleSheet(
+            f"color: {_secondary_text(self)}; font-size: 11px;")
         self.note.setWordWrap(True)
         self.status = QtWidgets.QLabel("Pendiente")
-        self.status.setStyleSheet("color: palette(mid); font-size: 11px;")
+        self.status.setStyleSheet(
+            f"color: {_secondary_text(self)}; font-size: 11px;")
 
         text_layout.addWidget(self.label)
         text_layout.addWidget(self.status)
@@ -715,11 +734,16 @@ class StepWidget(QtWidgets.QFrame):
 
     def set_state(self, state):
         # background, border, glow, texto, borde del marco, color del texto
+        dark = _is_dark_theme(self)
+        secondary = _secondary_text(self)
+        warning_text = "#ffd166" if dark else "#b8860b"
+        success_text = "#34c759" if dark else "#1e8449"
+        error_text = "#ff6b6b" if dark else "#c0392b"
         styles = {
-            "pending": ("#b8bec6", "#e3e7ec", QtGui.QColor(184, 190, 198, 120), "Pendiente", "palette(mid)", "palette(mid)"),
-            "running": ("#f5c542", "#ffe9a3", QtGui.QColor(245, 197, 66, 200), "En curso…", "#f5c542", "#b8860b"),
-            "done": ("#34c759", "#b7f0c8", QtGui.QColor(52, 199, 89, 190), "Completado", "#34c759", "#1e8449"),
-            "error": ("#e74c3c", "#ffb3aa", QtGui.QColor(231, 76, 60, 190), "Error", "#e74c3c", "#c0392b"),
+            "pending": ("#b8bec6", "#e3e7ec", QtGui.QColor(184, 190, 198, 120), "Pendiente", "palette(mid)", secondary),
+            "running": ("#f5c542", "#ffe9a3", QtGui.QColor(245, 197, 66, 200), "En curso…", "#f5c542", warning_text),
+            "done": ("#34c759", "#b7f0c8", QtGui.QColor(52, 199, 89, 190), "Completado", "#34c759", success_text),
+            "error": ("#e74c3c", "#ffb3aa", QtGui.QColor(231, 76, 60, 190), "Error", "#e74c3c", error_text),
         }
         background, border, glow, text, frame_border, text_color = styles[state]
         self.dot.setStyleSheet(f"background-color: {background}; border: 2px solid {border}; border-radius: 10px;")
@@ -778,12 +802,12 @@ class AssistantWindow(QtWidgets.QWidget):
             "Prepara el sistema para crear snapshots automaticos con Timeshift y Grub-Btrfs. "
             "Pulsa «Iniciar asistente» y se pedira la contraseña de administrador.")
         self.subtitle.setWordWrap(True)
-        self.subtitle.setStyleSheet("color: palette(mid);")
+        self.subtitle.setStyleSheet(f"color: {_secondary_text(self)};")
         root.addWidget(self.subtitle)
 
         # Headline
         self.headline = QtWidgets.QLabel("Listo para comenzar")
-        self.headline.setStyleSheet("color: palette(mid);")
+        self.headline.setStyleSheet(f"color: {_secondary_text(self)};")
         root.addWidget(self.headline)
 
         # Card con pasos
@@ -828,7 +852,7 @@ class AssistantWindow(QtWidgets.QWidget):
         self.btn_start.clicked.connect(self.start_assistant)
         self.btn_start.setEnabled(False)
         self.btn_start.setStyleSheet(
-            "QPushButton:disabled { background-color: #cccccc; color: #888888; }")
+            f"QPushButton:disabled {{ color: {_secondary_text(self)}; }}")
         footer_layout.addWidget(self.btn_start)
 
         self.btn_details = QtWidgets.QPushButton("Detalles")
@@ -860,12 +884,16 @@ class AssistantWindow(QtWidgets.QWidget):
         # detect_subvolumes() retorna (btrfs_root, has_at, has_athome)
         btrfs_root, has_at, has_athome = detect_subvolumes()
 
-        # Colores: SI en verde, NO en rojo
+        # Colores: SI en verde, NO en rojo (mas claros en tema oscuro)
+        dark = _is_dark_theme(self)
+        ok_color = "#34c759" if dark else "#27ae60"
+        no_color = "#ff6b6b" if dark else "#c0392b"
+
         def color_si_no(ok):
             if ok:
-                return "<span style='color:#27ae60;'>SI</span>"
+                return f"<span style='color:{ok_color};'>SI</span>"
             else:
-                return "<span style='color:#c0392b;'>NO</span>"
+                return f"<span style='color:{no_color};'>NO</span>"
 
         # Mostrar la detección real; el botón solo exige Btrfs en la raíz,
         # porque Timeshift funciona aunque los subvolúmenes tengan otros nombres.
@@ -915,7 +943,7 @@ class AssistantWindow(QtWidgets.QWidget):
         # Estilo sencillo, apariencia del sistema por defecto, sin colores extraños
         self.btn_start.setStyleSheet(
             "QPushButton { border: 2px solid #3498db; border-radius: 8px; padding: 6px 16px; font-weight: bold; }"
-            "QPushButton:disabled { border-color: #95a5a6; color: #7f8c8d; font-weight: normal; }"
+            f"QPushButton:disabled {{ border-color: #95a5a6; color: {_secondary_text(self)}; font-weight: normal; }}"
         )
         # Footer siempre visible
         self.footer.show()
@@ -1022,7 +1050,8 @@ class AssistantWindow(QtWidgets.QWidget):
 
     def _finish_success(self):
         self.headline.setText("● Asistente completado")
-        self.headline.setStyleSheet("color: #1e8449; font-weight: 600;")
+        success_color = "#34c759" if _is_dark_theme(self) else "#1e8449"
+        self.headline.setStyleSheet(f"color: {success_color}; font-weight: 600;")
         self.footer_label.setText(
             "<span style='color:#34c759;'>●</span> "
             "El sistema esta listo para crear snapshots automaticos.")
@@ -1038,9 +1067,12 @@ class AssistantWindow(QtWidgets.QWidget):
         if failed_step:
             self.set_step_state(failed_step, "error")
         self.headline.setText("● No se pudo completar")
-        self.headline.setStyleSheet("color: #c0392b; font-weight: 600;")
+        dark = _is_dark_theme(self)
+        headline_color = "#ff6b6b" if dark else "#c0392b"
+        self.headline.setStyleSheet(f"color: {headline_color}; font-weight: 600;")
+        footer_dot = "#ff6b6b" if dark else "#e74c3c"
         self.footer_label.setText(
-            f"<span style='color:#e74c3c;'>●</span> {message}")
+            f"<span style='color:{footer_dot};'>●</span> {message}")
         self.btn_start.hide()
         self.btn_details.show()
         self.btn_close.show()
@@ -1050,19 +1082,25 @@ class AssistantWindow(QtWidgets.QWidget):
 
     # ------------------------------------------------------------------ detalles
     def show_details(self):
-        done = [s for s in self.rows if self.rows[s].dot.styleSheet().contains("#34c759")]
-        error = [s for s in self.rows if self.rows[s].dot.styleSheet().contains("#e74c3c")]
+        done = [s for s in self.rows if "#34c759" in self.rows[s].dot.styleSheet()]
+        error = [s for s in self.rows if "#e74c3c" in self.rows[s].dot.styleSheet()]
         pending = [s for s in self.rows if s not in done and s not in error]
+
+        dark = _is_dark_theme(self)
+        muted = _secondary_text(self)
+        done_color = "#34c759"
+        error_color = "#ff6b6b" if dark else "#e74c3c"
+        pending_color = "#f5c542"
 
         if error:
             headline = f"El asistente termino, pero {len(error)} parte(s) no se pudo completar."
-            color = "#e74c3c"
+            color = error_color
         elif pending:
             headline = "El asistente no llego a completarse."
-            color = "#f5c542"
+            color = pending_color
         else:
             headline = "¡Todo ha ido bien!"
-            color = "#34c759"
+            color = done_color
 
         parts = [
             f"<h2 style='color:{color};'>{headline}</h2>",
@@ -1077,11 +1115,11 @@ class AssistantWindow(QtWidgets.QWidget):
             dot_style = self.rows[step_id].dot.styleSheet()
             if "#34c759" in dot_style:
                 status = "Correcto"
-                status_color = "#34c759"
+                status_color = done_color
                 explanation = "Esta tarea termino correctamente."
             elif "#e74c3c" in dot_style:
                 status = "No se pudo completar"
-                status_color = "#e74c3c"
+                status_color = error_color
                 explanation = "Esta tarea no se pudo completar."
             else:
                 status = "No se ejecuto"
@@ -1091,12 +1129,12 @@ class AssistantWindow(QtWidgets.QWidget):
                 "<p style='margin-bottom:2px;'>"
                 f"<span style='color:{status_color};'>●</span> <b>{label}</b> "
                 f"<span style='color:{status_color};'>— {status}</span></p>"
-                f"<p style='margin-top:0px; color:#8a8f98;'>{explanation}</p>"
+                f"<p style='margin-top:0px; color:{muted};'>{explanation}</p>"
             )
 
         parts.append("<hr>")
         parts.append(
-            "<p style='color:#8a8f98;'>Recomendacion: reinicie el equipo y verifique "
+            f"<p style='color:{muted};'>Recomendacion: reinicie el equipo y verifique "
             "que GRUB muestre las entradas de snapshots. Para restaurar el sistema "
             "desde un snapshot de la raiz suele ser necesario arrancar desde un "
             "entorno Live o desde una entrada de GRUB.</p>")

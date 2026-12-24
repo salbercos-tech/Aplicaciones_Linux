@@ -4,9 +4,17 @@
 snapper_manager.py - Gestor gráfico de snapshots de Snapper con integración en GRUB (grub-btrfs).
 
 Fichero único portable: solo necesita la biblioteca estándar de Python 3 y
-tkinter. El icono de la aplicación va incrustado en el propio archivo, así
-que no hace falta ningún recurso externo. Compatible con Debian/Ubuntu y
-derivados, Fedora/RHEL y derivados, Arch y derivados, y openSUSE.
+tkinter. La ventana de preparación inicial (solo si faltan herramientas) usa
+PySide6 o PyQt6, igual que timeshift_manager.py. El icono de la aplicación va
+incrustado en el propio archivo, así que no hace falta ningún recurso externo.
+Compatible con Debian/Ubuntu y derivados, Fedora/RHEL y derivados, Arch y
+derivados, y openSUSE.
+
+Al arrancar comprueba si Snapper está instalado y configurado y si Grub-Btrfs
+está listo. Si falta algo abre una ventana de preparación (parecida a la de
+Timeshift Manager) que instala Snapper, crea su configuración, instala
+Grub-Btrfs si hace falta y actualiza GRUB; al terminar abre automáticamente
+la ventana principal. Si ya está todo listo, va directo a la ventana principal.
 
 Funciones:
   - Listar las configuraciones y los snapshots de Snapper
@@ -21,10 +29,12 @@ Requisitos:
   - snapper, con al menos una configuración creada (p. ej. "root")
   - python3 con tkinter
   - pkexec (polkit) o sudo para las operaciones privilegiadas
+  - PySide6 o PyQt6 solo para la ventana de preparación inicial
   - grub-btrfs (opcional; sin él, la regeneración de GRUB sigue funcionando)
 
 Uso:
   python3 snapper_manager.py
+  python3 snapper_manager.py --setup   # fuerza la ventana de preparación
 """
 
 import glob
@@ -37,6 +47,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import traceback
 import unicodedata
 from datetime import datetime
 
@@ -47,12 +58,41 @@ try:
 except ImportError:  # tkinter no instalado
     tk = None
 
+# Qt solo se usa en la ventana de preparación inicial (igual que en
+# timeshift_manager.py). Si no está disponible, la app principal sigue
+# funcionando con tkinter cuando Snapper ya está instalado.
+try:
+    from PySide6 import QtCore, QtGui, QtWidgets
+    QT_BINDING = "PySide6"
+except Exception:
+    try:
+        from PyQt6 import QtCore, QtGui, QtWidgets
+        QT_BINDING = "PyQt6"
+    except Exception:
+        QtCore = QtGui = QtWidgets = None
+        QT_BINDING = None
+
+if QtCore is not None:
+    QtSignal = getattr(QtCore, "Signal", None) or getattr(QtCore, "pyqtSignal")
+    QtSlot = getattr(QtCore, "Slot", None) or getattr(QtCore, "pyqtSlot")
+else:
+    QtSignal = QtSlot = None
+
+SCRIPT_PATH = os.path.abspath(__file__)
 APP_NAME = "Snapper Manager"
 DEFAULT_DESCRIPTION = "Snapshot manual"
 FONT_CANDIDATES = ("Inter", "Cantarell", "Noto Sans", "DejaVu Sans",
                    "Liberation Sans", "Ubuntu", "Roboto", "Open Sans")
 GRUB_CFG_CANDIDATES = ("/boot/grub/grub.cfg", "/boot/grub2/grub.cfg")
 SBIN_DIRS = ("/usr/local/sbin", "/usr/sbin", "/sbin")
+
+SNAPPER_CONFIG_DIR = "/etc/snapper/configs"
+GRUB_BTRFS_REPO = "https://github.com/Antynea/grub-btrfs"
+GRUB_BTRFS_SETUP = "/usr/bin/grub-btrfs-setup"
+GRUB_BTRFSD_DROPIN_DIR = "/etc/systemd/system/grub-btrfsd.service.d"
+GRUB_BTRFS_REPO_DIR = os.path.join(
+    os.path.expanduser("~"), ".local", "share", "snapper-manager", "grub-btrfs")
+SUSE_NATIVE_GRUB_SCRIPT = "/etc/grub.d/80_suse_btrfs_snapshot"
 
 SNAPPER_TIMELINE_TIMER = "snapper-timeline.timer"
 TIMELINE_TIMER_DROPIN = "/etc/systemd/system/snapper-timeline.timer.d/override.conf"
@@ -312,8 +352,23 @@ def have(name):
 
 
 def grub_btrfs_installed():
-    """grub-btrfs instala un script en /etc/grub.d (p. ej. 41_snapshots-btrfs)."""
-    return bool(glob.glob("/etc/grub.d/*btrfs*"))
+    """True si grub-btrfs está instalado (script en /etc/grub.d o demonio)."""
+    return (
+        os.path.exists("/etc/grub.d/41_snapshots-btrfs")
+        or bool(glob.glob("/etc/grub.d/*snapshots-btrfs*"))
+        or os.path.exists(GRUB_BTRFS_SETUP)
+        or have("grub-btrfsd")
+    )
+
+
+def suse_native_snapshots():
+    """openSUSE trae su propia integración de snapshots en GRUB."""
+    return is_opensuse() and os.path.exists(SUSE_NATIVE_GRUB_SCRIPT)
+
+
+def grub_integration_ready():
+    """Hay integración de snapshots en GRUB (grub-btrfs o la nativa de openSUSE)."""
+    return grub_btrfs_installed() or suse_native_snapshots()
 
 
 def grub_mkconfig_command():
@@ -668,7 +723,681 @@ def regenerate_grub_config():
 
 
 # ---------------------------------------------------------------------------
-# Interfaz gráfica
+# Preparación inicial: detección, instalación y configuración
+# (mismo esquema que timeshift_manager.py)
+# ---------------------------------------------------------------------------
+
+def snapper_configured():
+    """True si existe al menos una configuración de Snapper (p. ej. 'root')."""
+    try:
+        return any(
+            not name.startswith(".") for name in os.listdir(SNAPPER_CONFIG_DIR)
+        )
+    except OSError:
+        return False
+
+
+def setup_needed():
+    """True si falta Snapper, su configuración, tkinter o la integración con GRUB."""
+    return (
+        not have("snapper")
+        or not snapper_configured()
+        or not grub_integration_ready()
+        or tk is None
+    )
+
+
+def run_privileged_script(script_text, timeout=900):
+    """Ejecuta un script bash con pkexec/sudo (o directamente si ya somos root)."""
+    tmp = tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False, encoding="utf-8")
+    script_path = tmp.name
+    try:
+        tmp.write(script_text)
+        tmp.close()
+        os.chmod(script_path, 0o755)
+        if os.geteuid() == 0:
+            cmd = ["bash", script_path]
+        else:
+            cmd = privilege_prefix() + ["bash", script_path]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True,
+                                  check=False, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise SnapperError("Tiempo de espera agotado ejecutando tarea de administrador.")
+        except OSError as exc:
+            raise SnapperError(f"No se pudo ejecutar la tarea con privilegios: {exc}") from exc
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout
+                      or f"código de salida {proc.returncode}").strip()
+            raise SnapperError(detail)
+        return proc.stdout
+    finally:
+        try:
+            os.unlink(script_path)
+        except OSError:
+            pass
+
+
+def is_btrfs_root():
+    """True si la raíz (/) está montada en Btrfs."""
+    try:
+        out = run_cmd(["findmnt", "-n", "-o", "FSTYPE", "/"])
+        if "btrfs" in out.lower():
+            return True
+    except Exception:
+        pass
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 3 and parts[1] == "/" and parts[2] == "btrfs":
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def detect_subvolumes():
+    """Detecta los subvolúmenes Btrfs @ y @home leyendo /proc/mounts.
+
+    Devuelve (btrfs_root, has_at, has_athome).
+    """
+    btrfs_root = False
+    has_at = False
+    has_athome = False
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) < 4:
+                    continue
+                _dev, mountpoint, fstype, options = parts[0], parts[1], parts[2], parts[3]
+                if fstype.lower() != "btrfs":
+                    continue
+                if mountpoint == "/":
+                    btrfs_root = True
+                subvol = None
+                for opt in options.split(","):
+                    if opt.startswith("subvol="):
+                        subvol = opt.split("=", 1)[1].strip("/")
+                        break
+                if not subvol:
+                    continue
+                if subvol == "@" or subvol.startswith("@/"):
+                    has_at = True
+                if (subvol == "@home" or subvol.startswith("@home/")
+                        or subvol == "@/home" or subvol.startswith("@/home/")):
+                    has_athome = True
+                if mountpoint == "/home" and (subvol == "home" or subvol.startswith("@home")):
+                    has_athome = True
+    except Exception:
+        pass
+    return btrfs_root, has_at, has_athome
+
+
+def packages_to_install():
+    """Paquetes necesarios para Snapper + Grub-Btrfs según la distribución."""
+    family = distro_family()
+    if family == "debian":
+        pkgs = ["snapper", "btrfs-progs", "grub-common", "make", "git", "inotify-tools"]
+        tk_pkg = "python3-tk"
+    elif family == "fedora":
+        pkgs = ["snapper", "btrfs-progs", "grub2-tools", "make", "git", "inotify-tools"]
+        tk_pkg = "python3-tkinter"
+    elif family == "arch":
+        pkgs = ["snapper", "btrfs-progs", "grub", "make", "git", "inotify-tools"]
+        tk_pkg = "tk"
+    elif family == "opensuse":
+        pkgs = ["snapper", "btrfsprogs", "grub2", "make", "git", "inotify-tools"]
+        tk_pkg = "python3-tk"
+    else:
+        raise SnapperError("Distribución no soportada para la instalación automática.")
+    if tk is None:
+        pkgs.append(tk_pkg)
+    return pkgs
+
+
+def install_packages(privileged=True):
+    """Instala los paquetes de Snapper y dependencias con el gestor de la distro."""
+    family = distro_family()
+    pkgs = packages_to_install()
+    pkg_str = " ".join(shlex.quote(p) for p in pkgs)
+    lines = ["#!/usr/bin/env bash", "set -euo pipefail"]
+    if family == "debian":
+        lines.append("export DEBIAN_FRONTEND=noninteractive")
+        lines.append("apt-get update")
+        lines.append(f"apt-get install -y {pkg_str}")
+    elif family == "fedora":
+        lines.append(f"dnf install -y {pkg_str}")
+    elif family == "arch":
+        lines.append(f"pacman -Sy --needed --noconfirm {pkg_str}")
+    elif family == "opensuse":
+        lines.append(f"zypper --non-interactive install {pkg_str}")
+    else:
+        raise SnapperError("Distribución no soportada para la instalación automática.")
+    script = "\n".join(lines) + "\n"
+    if privileged:
+        run_privileged_script(script, timeout=900)
+    else:
+        subprocess.run(["bash", "-c", "\n".join(lines[2:])], check=True)
+    return pkgs
+
+
+def install_grub_btrfs_from_github():
+    """Clona e instala grub-btrfs desde GitHub (make install + GRUB + servicio)."""
+    repo_dir = GRUB_BTRFS_REPO_DIR
+    repo_q = shlex.quote(repo_dir)
+    url_q = shlex.quote(GRUB_BTRFS_REPO)
+    script = f"""#!/usr/bin/env bash
+set -euo pipefail
+REPO_DIR={repo_q}
+REPO_URL={url_q}
+mkdir -p "$(dirname "$REPO_DIR")"
+if [ -d "$REPO_DIR/.git" ]; then
+  git -c safe.directory="$REPO_DIR" -C "$REPO_DIR" pull --ff-only
+else
+  rm -rf "$REPO_DIR"
+  git clone --depth 1 "$REPO_URL" "$REPO_DIR"
+fi
+if [ -n "${{PKEXEC_UID:-}}" ]; then
+  chown -R "$PKEXEC_UID:$(id -g "$PKEXEC_UID")" "$REPO_DIR"
+fi
+cd "$REPO_DIR"
+if [ -f "$REPO_DIR/config" ]; then
+  if [ -d /boot/grub2 ] || command -v grub2-mkconfig >/dev/null 2>&1; then
+    MKCFG_BIN="$(command -v grub2-mkconfig || echo /sbin/grub2-mkconfig)"
+    sed -i "/^GRUB_BTRFS_GRUB_DIRNAME=/d;/^GRUB_BTRFS_MKCONFIG=/d;/^GRUB_BTRFS_SCRIPT_CHECK=/d" "$REPO_DIR/config"
+    printf '\\nGRUB_BTRFS_GRUB_DIRNAME="/boot/grub2"\\nGRUB_BTRFS_MKCONFIG="%s"\\nGRUB_BTRFS_SCRIPT_CHECK="grub2-script-check"\\n' "$MKCFG_BIN" >> "$REPO_DIR/config"
+  fi
+fi
+make install
+if command -v update-grub >/dev/null 2>&1; then
+  update-grub
+elif command -v grub2-mkconfig >/dev/null 2>&1; then
+  grub2-mkconfig -o /boot/grub2/grub.cfg
+elif command -v grub-mkconfig >/dev/null 2>&1; then
+  grub-mkconfig -o /boot/grub/grub.cfg
+fi
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl daemon-reload || true
+  systemctl enable --now grub-btrfsd.service || true
+fi
+"""
+    run_privileged_script(script, timeout=600)
+
+
+def setup_snapper_config():
+    """Crea la configuración 'root' si falta y activa los temporizadores de Snapper."""
+    snapper = find_cmd("snapper") or "snapper"
+    root_config = os.path.join(SNAPPER_CONFIG_DIR, "root")
+    script = f"""#!/usr/bin/env bash
+set -euo pipefail
+if [ ! -f {shlex.quote(root_config)} ]; then
+  {shlex.quote(snapper)} -c root create-config /
+fi
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl enable --now snapper-timeline.timer || true
+  systemctl enable --now snapper-cleanup.timer || true
+fi
+"""
+    run_privileged_script(script, timeout=300)
+
+
+def configure_grub_btrfsd_for_snapper():
+    """Ajusta grub-btrfsd para vigilar los snapshots de Snapper (/.snapshots)."""
+    script = r"""#!/usr/bin/env bash
+set -euo pipefail
+if ! command -v systemctl >/dev/null 2>&1 || [ ! -d /run/systemd/system ]; then
+  exit 0
+fi
+GRUBD="$(command -v grub-btrfsd || true)"
+if [ -z "$GRUBD" ]; then
+  exit 0
+fi
+install -d -m 755 /etc/systemd/system/grub-btrfsd.service.d
+# zz- para que prevalezca sobre el drop-in --timeshift-auto si existiera.
+cat > /etc/systemd/system/grub-btrfsd.service.d/zz-snapper.conf <<EOF
+[Service]
+ExecStart=
+ExecStart=$GRUBD --syslog /.snapshots
+EOF
+systemctl daemon-reload || true
+systemctl enable --now grub-btrfsd.service || true
+systemctl restart grub-btrfsd.service || true
+"""
+    run_privileged_script(script, timeout=120)
+
+
+# ---------------------------------------------------------------------------
+# Ventana de preparación inicial en Qt (estilo timeshift_manager.py)
+# ---------------------------------------------------------------------------
+
+if QtCore is not None:
+
+    class SetupStepWidget(QtWidgets.QFrame):
+        """Fila de un paso: punto circular + título/nota + estado."""
+
+        def __init__(self, label, note):
+            super().__init__()
+            self.setObjectName("setupStepRow")
+            self.ui_state = "pending"
+            layout = QtWidgets.QHBoxLayout(self)
+            layout.setContentsMargins(10, 8, 10, 8)
+            layout.setSpacing(12)
+
+            self.dot = QtWidgets.QLabel()
+            self.dot.setFixedSize(20, 20)
+            self._effect = QtWidgets.QGraphicsDropShadowEffect(self.dot)
+            self._effect.setBlurRadius(16)
+            self._effect.setOffset(0, 0)
+            self.dot.setGraphicsEffect(self._effect)
+
+            text_layout = QtWidgets.QVBoxLayout()
+            text_layout.setSpacing(2)
+            self.label = QtWidgets.QLabel(f"<b>{label}</b>")
+            self.note = QtWidgets.QLabel(note)
+            self.note.setStyleSheet("color: palette(mid); font-size: 11px;")
+            self.note.setWordWrap(True)
+            self.status = QtWidgets.QLabel("Pendiente")
+            self.status.setStyleSheet("color: palette(mid); font-size: 11px;")
+
+            text_layout.addWidget(self.label)
+            text_layout.addWidget(self.status)
+
+            layout.addWidget(self.dot)
+            layout.addLayout(text_layout, 1)
+            self.set_state("pending")
+
+        def set_state(self, state):
+            styles = {
+                "pending": ("#b8bec6", "#e3e7ec", QtGui.QColor(184, 190, 198, 120),
+                            "Pendiente", "palette(mid)", "palette(mid)"),
+                "running": ("#f5c542", "#ffe9a3", QtGui.QColor(245, 197, 66, 200),
+                            "En curso…", "#f5c542", "#b8860b"),
+                "done": ("#34c759", "#b7f0c8", QtGui.QColor(52, 199, 89, 190),
+                         "Completado", "#34c759", "#1e8449"),
+                "error": ("#e74c3c", "#ffb3aa", QtGui.QColor(231, 76, 60, 190),
+                          "Error", "#e74c3c", "#c0392b"),
+            }
+            background, border, glow, text, frame_border, text_color = styles[state]
+            self.ui_state = state
+            self.dot.setStyleSheet(
+                f"background-color: {background}; border: 2px solid {border}; border-radius: 10px;")
+            self._effect.setColor(glow)
+            self.status.setText(text)
+            self.status.setStyleSheet(
+                f"color: {text_color}; font-size: 11px; font-weight: 600;")
+            self.setStyleSheet(
+                f"QFrame#setupStepRow {{ background-color: transparent; "
+                f"border: 1px solid {frame_border}; border-radius: 10px; }}")
+
+    class SnapperSetupAssistant(QtWidgets.QDialog):
+        """Ventana de comprobación/preparación inicial de Snapper + Grub-Btrfs."""
+
+        _ui_call = QtSignal(object)
+
+        def __init__(self):
+            super().__init__()
+            self.setWindowTitle("Snapper Manager - Preparación inicial")
+            self.resize(720, 580)
+            self.setMinimumWidth(620)
+            self._ui_call.connect(
+                self._run_ui_call, QtCore.Qt.ConnectionType.QueuedConnection)
+            self.busy = False
+            self.completed = False
+            self._warning_message = None
+            self.requirements_ok = False
+
+            self.steps = [
+                ("requisitos", "Requisitos del sistema",
+                 "Detecta distribución, Btrfs, subvolúmenes @ y @home, Snapper y Grub-Btrfs."),
+                ("instalacion", "Instalar aplicaciones",
+                 "Instala Snapper, dependencias Btrfs, git y make; y Grub-Btrfs si falta."),
+                ("config_snapper", "Configurar Snapper",
+                 "Crea la configuración 'root' si falta y activa los temporizadores de snapshots."),
+                ("config_grub", "Configurar Grub-Btrfs",
+                 "Instala Grub-Btrfs desde GitHub si falta, lo conecta con Snapper y actualiza GRUB."),
+                ("final", "Finalizado",
+                 "Snapper listo. Se abrirá automáticamente la ventana principal de Snapper Manager."),
+            ]
+
+            self._build_ui()
+            self._detect_and_show()
+
+        def _build_ui(self):
+            root = QtWidgets.QVBoxLayout(self)
+            root.setContentsMargins(24, 24, 24, 18)
+            root.setSpacing(10)
+
+            self.title = QtWidgets.QLabel("Snapper Manager · Preparación inicial")
+            title_font = self.title.font()
+            title_font.setPointSize(18)
+            title_font.setBold(True)
+            self.title.setFont(title_font)
+            root.addWidget(self.title)
+
+            self.subtitle = QtWidgets.QLabel(
+                "Prepara el sistema para crear y restaurar snapshots con Snapper y Grub-Btrfs. "
+                "Pulsa «Iniciar» y se pedirá la contraseña de administrador. "
+                "Al terminar se abrirá la ventana principal de Snapper Manager.")
+            self.subtitle.setWordWrap(True)
+            self.subtitle.setStyleSheet("color: palette(mid);")
+            root.addWidget(self.subtitle)
+
+            self.headline = QtWidgets.QLabel("Comprobando el sistema…")
+            self.headline.setWordWrap(True)
+            self.headline.setStyleSheet("color: palette(mid);")
+            root.addWidget(self.headline)
+
+            self.card = QtWidgets.QFrame()
+            self.card.setObjectName("setupCard")
+            self.card.setStyleSheet(
+                "QFrame#setupCard { border: 1px solid palette(mid); border-radius: 14px; }")
+            card_layout = QtWidgets.QVBoxLayout(self.card)
+            card_layout.setContentsMargins(14, 14, 14, 14)
+            card_layout.setSpacing(6)
+
+            self.rows = {}
+            for step_id, label, note in self.steps:
+                row = SetupStepWidget(label, note)
+                card_layout.addWidget(row)
+                self.rows[step_id] = row
+
+            card_layout.addStretch(1)
+            root.addWidget(self.card, 1)
+
+            self.progress = QtWidgets.QProgressBar()
+            self.progress.setRange(0, max(1, len(self.steps)))
+            self.progress.setValue(0)
+            self.progress.setTextVisible(False)
+            self.progress.setFixedHeight(6)
+            self.progress.setStyleSheet(
+                "QProgressBar { border: none; background-color: palette(midlight); border-radius: 3px; }"
+                "QProgressBar::chunk { background-color: #34c759; border-radius: 3px; }")
+            root.addWidget(self.progress)
+
+            self.footer = QtWidgets.QWidget()
+            footer_layout = QtWidgets.QHBoxLayout(self.footer)
+            footer_layout.setContentsMargins(0, 0, 0, 0)
+            self.footer_label = QtWidgets.QLabel("")
+            self.footer_label.setWordWrap(True)
+            self.footer_label.setStyleSheet("font-size: 14px; font-weight: 600;")
+            footer_layout.addWidget(self.footer_label, 1)
+
+            self.btn_start = QtWidgets.QPushButton("Iniciar")
+            self.btn_start.setDefault(True)
+            self.btn_start.clicked.connect(self.start_assistant)
+            self.btn_start.setStyleSheet(
+                "QPushButton { border: 2px solid #3498db; border-radius: 8px; "
+                "padding: 6px 16px; font-weight: bold; }"
+                "QPushButton:disabled { border-color: #95a5a6; color: #7f8c8d; "
+                "font-weight: normal; }")
+            footer_layout.addWidget(self.btn_start)
+
+            self.btn_details = QtWidgets.QPushButton("Detalles")
+            self.btn_details.clicked.connect(self.show_details)
+            self.btn_details.hide()
+            footer_layout.addWidget(self.btn_details)
+
+            self.btn_close = QtWidgets.QPushButton("Cerrar")
+            self.btn_close.clicked.connect(self.reject)
+            self.btn_close.hide()
+            footer_layout.addWidget(self.btn_close)
+
+            root.addWidget(self.footer)
+            self._center()
+
+        def _center(self):
+            screen = QtWidgets.QApplication.primaryScreen()
+            if not screen:
+                return
+            frame = self.frameGeometry()
+            frame.moveCenter(screen.availableGeometry().center())
+            self.move(frame.topLeft())
+
+        def _detect_and_show(self):
+            family = distro_family()
+            btrfs_root, has_at, has_athome = detect_subvolumes()
+            snapper_ok = have("snapper")
+            config_ok = snapper_configured()
+            grub_ok = grub_integration_ready()
+
+            def si_no(ok):
+                if ok:
+                    return "<span style='color:#27ae60;'>SI</span>"
+                return "<span style='color:#c0392b;'>NO</span>"
+
+            info = (
+                f"Distribución: {family}  |  Btrfs en raíz: {si_no(btrfs_root)}  |  "
+                f"Subvolumen @: {si_no(has_at)}  |  Subvolumen @home: {si_no(has_athome)}<br>"
+                f"Snapper instalado: {si_no(snapper_ok)}  |  "
+                f"Configuración de Snapper: {si_no(config_ok)}  |  "
+                f"Grub-Btrfs: {si_no(grub_ok)}"
+            )
+            self.headline.setText(info)
+            self.headline.setTextFormat(QtCore.Qt.TextFormat.RichText)
+
+            self.requirements_ok = btrfs_root and family != "unknown"
+            self.set_step_state("requisitos",
+                                "done" if self.requirements_ok else "error")
+            self.btn_start.setEnabled(self.requirements_ok)
+
+            if not self.requirements_ok:
+                if family == "unknown":
+                    self._warning_message = (
+                        "No se reconoció la distribución del sistema.\n\n"
+                        "El asistente necesita una distribución soportada "
+                        "(Debian/Ubuntu, Fedora, Arch u openSUSE).")
+                else:
+                    self._warning_message = (
+                        "No se detectó Btrfs montado en la raíz (/).\n\n"
+                        "El asistente necesita Btrfs para configurar Snapper y "
+                        "Grub-Btrfs. Revisa el particionado del sistema o ejecuta "
+                        "el asistente en un sistema con Btrfs en la raíz.")
+                QtCore.QTimer.singleShot(0, self._show_startup_warning)
+
+        def _show_startup_warning(self):
+            if self._warning_message:
+                QtWidgets.QMessageBox.warning(
+                    self, "Requisitos del sistema", self._warning_message)
+
+        def set_step_state(self, step_id, state):
+            row = self.rows.get(step_id)
+            if row:
+                row.set_state(state)
+
+        def start_assistant(self):
+            if self.busy or not self.requirements_ok:
+                return
+            self.busy = True
+            self.btn_start.hide()
+            self.btn_close.hide()
+            self.btn_details.hide()
+            self.worker = threading.Thread(target=self._run_all, daemon=True)
+            self.worker.start()
+
+        def _run_all(self):
+            current = "requisitos"
+            try:
+                self._ui(lambda: self.set_step_state("requisitos", "done"))
+                self._ui(lambda: self.progress.setValue(1))
+
+                current = "instalacion"
+                self._ui(lambda: self.set_step_state("instalacion", "running"))
+                if have("snapper") and grub_integration_ready() and tk is not None:
+                    self._ui(lambda: self.headline.setText(
+                        "Paso 1 de 4 · Snapper y Grub-Btrfs ya están instalados; "
+                        "se omiten los paquetes."))
+                else:
+                    self._ui(lambda: self.headline.setText(
+                        "Paso 1 de 4 · Instalando aplicaciones necesarias…"))
+                    install_packages(privileged=True)
+                self._ui(lambda: self.headline.setText(
+                    "Paquetes y herramientas necesarios listos."))
+                self._ui(lambda: self.set_step_state("instalacion", "done"))
+                self._ui(lambda: self.progress.setValue(2))
+
+                current = "config_snapper"
+                self._ui(lambda: self.set_step_state("config_snapper", "running"))
+                self._ui(lambda: self.headline.setText(
+                    "Paso 2 de 4 · Configurando Snapper…"))
+                setup_snapper_config()
+                self._ui(lambda: self.set_step_state("config_snapper", "done"))
+                self._ui(lambda: self.progress.setValue(3))
+
+                current = "config_grub"
+                self._ui(lambda: self.set_step_state("config_grub", "running"))
+                self._ui(lambda: self.headline.setText(
+                    "Paso 3 de 4 · Configurando Grub-Btrfs…"))
+                if not grub_integration_ready():
+                    self._ui(lambda: self.headline.setText(
+                        "Paso 3 de 4 · Instalando Grub-Btrfs desde GitHub…"))
+                    install_grub_btrfs_from_github()
+                if grub_btrfs_installed():
+                    configure_grub_btrfsd_for_snapper()
+                regenerate_grub_config()
+                self._ui(lambda: self.set_step_state("config_grub", "done"))
+                self._ui(lambda: self.progress.setValue(4))
+
+                current = "final"
+                self._ui(lambda: self.set_step_state("final", "done"))
+                self._ui(lambda: self.progress.setValue(5))
+                self._ui(self._finish_success)
+            except Exception as exc:  # noqa: BLE001
+                failed = current
+                message = str(exc)
+                self._ui(lambda: self._finish_error(message, failed))
+
+        def _ui(self, func):
+            self._ui_call.emit(func)
+
+        @QtSlot(object)
+        def _run_ui_call(self, func):
+            try:
+                func()
+            except Exception:
+                traceback.print_exc()
+
+        def _finish_success(self):
+            self.completed = True
+            self.busy = False
+            self.headline.setText("● Asistente completado")
+            self.headline.setStyleSheet("color: #1e8449; font-weight: 600;")
+            self.footer_label.setText(
+                "<span style='color:#34c759;'>●</span> "
+                "Sistema listo. Abriendo Snapper Manager…")
+            self.btn_start.hide()
+            self.btn_details.show()
+            self.btn_close.hide()
+            # Paso automático a la ventana principal (cierra con resultado aceptado).
+            QtCore.QTimer.singleShot(1200, self.accept)
+
+        def _finish_error(self, message, failed_step=None):
+            if failed_step:
+                self.set_step_state(failed_step, "error")
+            self.headline.setText("● No se pudo completar")
+            self.headline.setStyleSheet("color: #c0392b; font-weight: 600;")
+            self.footer_label.setText(
+                f"<span style='color:#e74c3c;'>●</span> {message}")
+            self.btn_start.hide()
+            self.btn_details.show()
+            self.btn_close.show()
+            self.btn_close.setFocus()
+            self.busy = False
+
+        def show_details(self):
+            done = [sid for sid, row in self.rows.items() if row.ui_state == "done"]
+            errors = [sid for sid, row in self.rows.items() if row.ui_state == "error"]
+            pending = [sid for sid, row in self.rows.items()
+                       if sid not in done and sid not in errors]
+
+            if errors:
+                headline = f"El asistente terminó, pero {len(errors)} parte(s) no se pudo completar."
+                color = "#e74c3c"
+            elif pending:
+                headline = "El asistente no llegó a completarse."
+                color = "#f5c542"
+            else:
+                headline = "¡Todo ha ido bien!"
+                color = "#34c759"
+
+            parts = [
+                f"<h2 style='color:{color};'>{headline}</h2>",
+                f"<p>Se completaron <b>{len(done)} de {len(self.steps)}</b> tareas.</p>",
+            ]
+            if pending:
+                parts.append("<p>Algunas tareas no llegaron a ejecutarse.</p>")
+            parts.append("<hr>")
+            for step_id, label, _note in self.steps:
+                state = self.rows[step_id].ui_state
+                if state == "done":
+                    status, status_color = "Correcto", "#34c759"
+                    explanation = "Esta tarea terminó correctamente."
+                elif state == "error":
+                    status, status_color = "No se pudo completar", "#e74c3c"
+                    explanation = "Esta tarea no se pudo completar."
+                else:
+                    status, status_color = "No se ejecutó", "#b8bec6"
+                    explanation = "Esta tarea no llegó a ejecutarse."
+                parts.append(
+                    "<p style='margin-bottom:2px;'>"
+                    f"<span style='color:{status_color};'>●</span> <b>{label}</b> "
+                    f"<span style='color:{status_color};'>— {status}</span></p>"
+                    f"<p style='margin-top:0px; color:#8a8f98;'>{explanation}</p>"
+                )
+            parts.append("<hr>")
+            parts.append(
+                "<p style='color:#8a8f98;'>Recomendación: si restauras un snapshot con "
+                "Snapper, reinicia el equipo para arrancar el sistema restaurado. "
+                "Comprueba que GRUB muestra las entradas de snapshots.</p>")
+
+            dialog = QtWidgets.QDialog(self)
+            dialog.setWindowTitle("Detalles del asistente")
+            dialog.resize(680, 620)
+            layout = QtWidgets.QVBoxLayout(dialog)
+            text = QtWidgets.QTextBrowser()
+            text.setOpenExternalLinks(False)
+            text.setHtml("".join(parts))
+            layout.addWidget(text, 1)
+            buttons = QtWidgets.QHBoxLayout()
+            buttons.addStretch(1)
+            close = QtWidgets.QPushButton("Cerrar")
+            close.clicked.connect(dialog.accept)
+            close.setDefault(True)
+            buttons.addWidget(close)
+            layout.addLayout(buttons)
+            dialog.exec()
+
+        def closeEvent(self, event):
+            if self.busy:
+                QtWidgets.QMessageBox.warning(
+                    self, "Asistente en curso",
+                    "Espera a que termine antes de cerrar la ventana.")
+                event.ignore()
+            else:
+                event.accept()
+
+
+def run_setup_assistant():
+    """Ejecuta la ventana de preparación inicial y devuelve 0 si terminó bien."""
+    if QtCore is None:
+        show_fatal(
+            "La ventana de preparación inicial necesita PySide6 o PyQt6.\n\n"
+            "Instálalo con el gestor de paquetes de tu distribución "
+            "(por ejemplo: python3-pyqt6 / python3-pyside6) y vuelve a intentarlo.")
+        return 1
+    app = QtWidgets.QApplication.instance()
+    if app is None:
+        app = QtWidgets.QApplication([sys.argv[0]])
+    app.setApplicationName(APP_NAME)
+    window = SnapperSetupAssistant()
+    window.show()
+    app.exec()
+    return 0 if window.completed else 2
+
+
+# ---------------------------------------------------------------------------
+# Interfaz gráfica (ventana principal en tkinter)
 # ---------------------------------------------------------------------------
 
 class SnapperManagerApp(tk.Tk if tk is not None else object):
@@ -874,7 +1603,7 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
 
     def _after_change(self, message):
         """Tras crear o eliminar: refresca la lista y actualiza GRUB si es posible."""
-        if grub_btrfs_installed() and grub_mkconfig_command() is not None:
+        if grub_integration_ready() and grub_mkconfig_command() is not None:
             self.regenerate_grub(
                 then=lambda _r: self.refresh_snapshots(note=f"{message} · GRUB actualizado"),
                 on_error=lambda _e: self.refresh_snapshots(
@@ -1343,6 +2072,26 @@ def show_fatal(message):
 
 
 def main():
+    # La ventana de preparación inicial se ejecuta en un proceso propio para
+    # no mezclar los bucles de eventos de Qt y tkinter en el mismo proceso.
+    if "--setup" in sys.argv[1:]:
+        return run_setup_assistant()
+
+    if setup_needed():
+        try:
+            proc = subprocess.run(
+                [sys.executable, SCRIPT_PATH, "--setup"], check=False)
+        except OSError as exc:
+            show_fatal(f"No se pudo abrir la ventana de preparación: {exc}")
+            return 1
+        if proc.returncode != 0:
+            # El usuario cerró el asistente o hubo un error (ya mostrado en él).
+            return proc.returncode
+        # Si tkinter se instaló durante la preparación, hay que recargar el
+        # proceso para poder importarlo y abrir la ventana principal.
+        if tk is None:
+            os.execv(sys.executable, [sys.executable, SCRIPT_PATH])
+
     family = distro_family()
     if tk is None:
         show_fatal("Falta tkinter. Instálalo con: "
