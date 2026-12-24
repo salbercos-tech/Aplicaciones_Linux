@@ -139,6 +139,14 @@ def grub_defaults_path() -> Path:
     return Path(os.environ.get("KDC_GRUB_DEFAULTS", "/etc/default/grub"))
 
 
+def grub_defaults_dropin_path() -> Path:
+    return (
+        grub_defaults_path().parent
+        / "grub.d"
+        / "zzzz-grubash-customizer.cfg"
+    )
+
+
 def grub_theme_dir() -> Path:
     override = os.environ.get("KDC_THEME_ROOT")
     root = Path(override) if override else grub_cfg_path().parent / "themes"
@@ -384,6 +392,16 @@ def _hex_rgb(value: str) -> str:
     if not re.fullmatch(r"[0-9a-fA-F]{6}", value):
         raise ValueError("Color no válido")
     return ",".join(str(int(value[i:i + 2], 16)) for i in (0, 2, 4))
+
+
+def contrast_color(value: str) -> str:
+    """Devuelve negro o blanco según el brillo del color de fondo."""
+    value = value.strip().lstrip("#")
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", value):
+        raise ValueError("Color no válido")
+    red, green, blue = (int(value[i:i + 2], 16) for i in (0, 2, 4))
+    luminance = 0.299 * red + 0.587 * green + 0.114 * blue
+    return "#000000" if luminance > 140 else "#FFFFFF"
 
 
 def write_solid_png(path: Path, hex_color: str, width: int = 8, height: int = 2) -> None:
@@ -870,6 +888,378 @@ def _flatten_grub_submenus(config_path: Path, flatten: bool) -> None:
     config_path.write_text(new_text, encoding="utf-8")
 
 
+def _update_grub_defaults(path: Path, updates: dict[str, str | None]) -> None:
+    """Fija (o elimina, con None) claves en /etc/default/grub."""
+    lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    for key, value in updates.items():
+        result, replaced = [], False
+        for line in lines:
+            if line.startswith(key + "="):
+                if value is None:
+                    continue
+                if not replaced:
+                    result.append(f'{key}="{value}"')
+                    replaced = True
+            else:
+                result.append(line)
+        if value is not None and not replaced:
+            result.append(f'{key}="{value}"')
+        lines = result
+    atomic_write(path, "\n".join(lines) + "\n")
+
+
+def _write_theme(
+    theme_dir: Path, *, color: str, accent: str, text_color: str,
+    underline: bool, image: str | None, background: str = "color",
+) -> None:
+    theme_dir.mkdir(parents=True, exist_ok=True)
+    selected_image = None
+    image_line = ""
+    if image:
+        source = Path(image).resolve()
+        selected_image = "background" + source.suffix.lower()
+        target = theme_dir / selected_image
+        if source != target.resolve():
+            shutil.copy2(source, target)
+        image_line = f'desktop-image: "{selected_image}"\n'
+    for extension in ("png", "jpg", "jpeg", "tga"):
+        candidate = theme_dir / f"background.{extension}"
+        if candidate.name != selected_image and candidate.exists():
+            candidate.unlink()
+    for stale in theme_dir.glob("underline_*.png"):
+        try:
+            stale.unlink()
+        except OSError:
+            pass
+    background_color = color
+    selected_item_color = accent
+    underline_color = accent
+    if background == "accent":
+        # El acento pasa a ser el fondo: el texto seleccionado y el subrayado
+        # necesitan un color que contraste para seguir siendo legibles.
+        background_color = accent
+        selected_item_color = contrast_color(accent)
+        underline_color = selected_item_color
+    # «inherit» sin item_pixmap_style deja la caja del elemento seleccionado
+    # sin imagen: desactiva cualquier fondo secundario del listado.
+    selected_style = "inherit"
+    if underline:
+        # Sólo el borde inferior (_s): GRUB lo escala en horizontal y dibuja
+        # una línea bajo la entrada seleccionada.
+        write_solid_png(theme_dir / "underline_s.png", underline_color)
+        selected_style = "underline_*.png"
+    theme_text = (
+        # Metadatos en comentarios (GRUB los ignora) para que la app recupere
+        # el modo de fondo y el acento reales al volver a abrirse.
+        f"# customizer-background: {background}\n"
+        f"# customizer-color: {color.upper()}\n"
+        f"# customizer-accent: {accent.upper()}\n"
+        # El título superior hereda el color del texto para que no quede
+        # invisible sobre fondos oscuros (GRUB lo pinta negro por defecto).
+        f'title-color: "{text_color.upper()}"\n'
+        'title-font: "DejaVu Sans Bold 16"\n'
+        f'desktop-color: "{background_color.upper()}"\n'
+        f"{image_line}"
+        '+ boot_menu {\n'
+        '  left = 20%\n  top = 20%\n  width = 60%\n  height = 60%\n'
+        f'  item_color = "{text_color.upper()}"\n'
+        f'  selected_item_color = "{selected_item_color.upper()}"\n'
+        f'  selected_item_pixmap_style = "{selected_style}"\n'
+        '  icon_width = 24\n  icon_height = 24\n'
+        '  item_height = 28\n  item_spacing = 6\n'
+        '  item_font = "DejaVu Sans Regular 14"\n'
+        '}\n'
+        '+ label {\n'
+        '  id = "__timeout__"\n'
+        '  text = "Arranca en %d s"\n'
+        '  color = "#A0A8B8"\n'
+        '  align = "center"\n'
+        '  left = 0\n  top = 88%\n'
+        '  width = 100%\n  height = 10%\n'
+        '}\n'
+    )
+    atomic_write(theme_dir / "theme.txt", theme_text)
+
+
+def _write_grub_dropin(theme_path: str) -> bool:
+    """Anula fondos genéricos en /etc/default/grub.d si la distro lo usa."""
+    dropin = grub_defaults_dropin_path()
+    if not dropin.parent.is_dir():
+        return False
+    atomic_write(dropin, (
+        "# Generado por GruBash Customizer.\n"
+        "# Anula los fondos genéricos de la distribución y fija el tema "
+        "propio.\n"
+        "GRUB_BACKGROUND=\n"
+        f'GRUB_THEME="{theme_path}"\n'
+    ))
+    return True
+
+
+def _strip_distro_background(config_path: Path) -> int:
+    """Neutraliza fondos que la distro inyecta directamente en grub.cfg.
+
+    Debian/Ubuntu suelen envolver el fondo en
+    ``if background_image "..."; then ... else ... fi``. Se cambia sólo la
+    condición para conservar el bloque de colores de respaldo.
+    """
+    if not config_path.is_file():
+        return 0
+    try:
+        text = config_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0
+    result: list[str] = []
+    count = 0
+    for line in text.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        newline = line[len(body):]
+        conditional = re.match(
+            r"^(\s*)(if|elif)\s+background_image\b(.*)$", body
+        )
+        if conditional:
+            indent, keyword, rest = conditional.groups()
+            then_match = re.search(r";\s*then\b(.*)$", rest)
+            tail = then_match.group(1) if then_match else ""
+            result.append(f"{indent}{keyword} false; then{tail}{newline}")
+            count += 1
+            continue
+        bare = re.match(
+            r"^(\s*)(?:set\s+)?background_image(?:\s|=|$)", body
+        )
+        if bare:
+            result.append(f"{bare.group(1)}true{newline}")
+            count += 1
+            continue
+        result.append(line)
+    if not count:
+        return 0
+    try:
+        shutil.copy2(
+            config_path, config_path.with_name(config_path.name + ".bak-background")
+        )
+    except OSError:
+        pass
+    config_path.write_text("".join(result), encoding="utf-8")
+    return count
+
+
+def _verify_grub_defaults(defaults: Path, theme_path: str) -> list[str]:
+    problems: list[str] = []
+    try:
+        text = defaults.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ["no se pudo leer /etc/default/grub"]
+    theme_match = re.search(r'(?m)^GRUB_THEME="?([^"\n]*)"?', text)
+    if not theme_match or theme_match.group(1).strip() != theme_path:
+        problems.append("GRUB_THEME no apunta al tema de la aplicación")
+    background_match = re.search(r"(?m)^GRUB_BACKGROUND=(.*)$", text)
+    if not background_match:
+        problems.append('falta GRUB_BACKGROUND=""')
+    else:
+        value = re.sub(r"\s+#.*$", "", background_match.group(1)).strip().strip("\"'")
+        if value:
+            problems.append("GRUB_BACKGROUND no está vacío")
+    if re.search(r'(?m)^GRUB_TERMINAL\s*=\s*"?console"?\s*$', text):
+        problems.append('GRUB_TERMINAL="console" impide el modo gráfico')
+    conf_dir = defaults.parent / "grub.d"
+    if conf_dir.is_dir():
+        # Se evalúa el último valor efectivo en orden alfabético: nuestro
+        # drop-in zzzz... se carga al final y neutraliza los anteriores.
+        dropin_bg = None
+        dropin_bg_file = None
+        dropin_theme = None
+        dropin_theme_file = None
+
+        def assignment_value(raw: str) -> str:
+            return re.sub(r"\s+#.*$", "", raw).strip().strip("\"'")
+
+        for conf in sorted(conf_dir.glob("*.cfg")):
+            try:
+                conf_text = conf.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for conf_line in conf_text.splitlines():
+                match = re.match(
+                    r"^\s*(?:export\s+)?GRUB_BACKGROUND=(.*)$", conf_line
+                )
+                if match:
+                    dropin_bg = assignment_value(match.group(1))
+                    dropin_bg_file = conf.name
+                match = re.match(
+                    r"^\s*(?:export\s+)?GRUB_THEME=(.*)$", conf_line
+                )
+                if match:
+                    dropin_theme = assignment_value(match.group(1))
+                    dropin_theme_file = conf.name
+        if dropin_bg:
+            problems.append(
+                f"{dropin_bg_file} redefine GRUB_BACKGROUND y puede restaurar "
+                "el fondo de la distribución"
+            )
+        if dropin_theme is not None and dropin_theme != theme_path:
+            problems.append(
+                f"{dropin_theme_file} redefine GRUB_THEME y sustituye el tema "
+                "de la aplicación"
+            )
+    return problems
+
+
+def _verify_grub_theme(
+    theme_dir: Path, *, color: str, accent: str, text_color: str,
+    underline: bool, image: str | None, background: str = "color",
+) -> list[str]:
+    problems: list[str] = []
+    try:
+        text = (theme_dir / "theme.txt").read_text(
+            encoding="utf-8", errors="replace"
+        )
+    except OSError:
+        return ["no se pudo leer el theme.txt del tema"]
+    expected_color = accent if background == "accent" else color
+    expected_accent = (
+        contrast_color(accent) if background == "accent" else accent
+    )
+    color_match = re.search(r'(?m)^\s*desktop-color\s*[=:]\s*"([^"]+)"', text)
+    if not color_match or color_match.group(1).upper() != expected_color.upper():
+        problems.append("el color de fondo del tema no coincide")
+    accent_match = re.search(
+        r'(?m)^\s*selected_item_color\s*[=:]\s*"([^"]+)"', text
+    )
+    if not accent_match or accent_match.group(1).upper() != expected_accent.upper():
+        problems.append("el color de acento del tema no coincide")
+    text_match = re.search(r'(?m)^\s*item_color\s*[=:]\s*"([^"]+)"', text)
+    if not text_match or text_match.group(1).upper() != text_color.upper():
+        problems.append("el color de texto del tema no coincide")
+    image_match = re.search(r'(?m)^\s*desktop-image\s*[=:]\s*"([^"]+)"', text)
+    if image:
+        if not image_match:
+            problems.append("el tema no incluye la imagen de fondo elegida")
+        elif not (theme_dir / image_match.group(1)).is_file():
+            problems.append("la imagen de fondo del tema no existe")
+    elif image_match:
+        problems.append("el tema conserva una imagen de fondo no solicitada")
+    pixmap_match = re.search(
+        r'(?m)^\s*selected_item_pixmap_style\s*[=:]\s*"([^"]*)"', text
+    )
+    pixmap = pixmap_match.group(1).strip() if pixmap_match else ""
+    if underline and "underline" not in pixmap:
+        problems.append("el subrayado del tema no está configurado")
+    if not underline and pixmap not in {"", "inherit"}:
+        problems.append("el tema conserva un fondo secundario del listado")
+    underline_files = list(theme_dir.glob("underline_*.png"))
+    if underline and not underline_files:
+        problems.append("falta la imagen de subrayado")
+    if not underline and underline_files:
+        problems.append("quedan imágenes de subrayado sin usar")
+    return problems
+
+
+def _verify_grub_cfg(config_path: Path, theme_dir: Path) -> list[str]:
+    try:
+        text = config_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    if not text.strip():
+        return []
+    problems: list[str] = []
+    theme_match = re.search(r"(?m)^\s*set\s+theme=([^\n]+)$", text)
+    expected = f"/{theme_dir.parent.name}/{theme_dir.name}/theme.txt"
+    if not theme_match or expected not in theme_match.group(1):
+        problems.append("grub.cfg no carga el tema de la aplicación")
+    if re.search(
+        r"(?m)^\s*(?:(?:if|elif)\s+|(?:set[ \t]+)?)"
+        r"background_image(?:[ \t=]|$)",
+        text,
+    ):
+        problems.append("grub.cfg contiene un background_image")
+    return problems
+
+
+def verify_grub_appearance(
+    *, color: str, accent: str, text_color: str, underline: bool,
+    image: str | None, background: str = "color",
+    defaults: Path | None = None, config_path: Path | None = None,
+    theme_dir: Path | None = None,
+) -> list[str]:
+    """Devuelve las desviaciones detectadas respecto a lo esperado."""
+    defaults = defaults or grub_defaults_path()
+    config_path = config_path or grub_cfg_path()
+    theme_dir = theme_dir or grub_theme_dir()
+    theme_path = str(theme_dir / "theme.txt")
+    problems = _verify_grub_defaults(defaults, theme_path)
+    problems += _verify_grub_theme(
+        theme_dir, color=color, accent=accent, text_color=text_color,
+        underline=underline, image=image, background=background,
+    )
+    problems += _verify_grub_cfg(config_path, theme_dir)
+    if list(config_path.parent.glob(".background_cache.*")):
+        problems.append("queda una caché de fondo de la distribución")
+    return problems
+
+
+def _ensure_grub_applied(
+    *, defaults: Path, config_path: Path, binary: str, theme_dir: Path,
+    color: str, accent: str, text_color: str, underline: bool,
+    image: str | None, flatten: bool, background: str = "color",
+) -> list[str]:
+    """Verifica lo aplicado y corrige automáticamente cualquier deriva."""
+    theme_path = str(theme_dir / "theme.txt")
+
+    def verify() -> list[str]:
+        return verify_grub_appearance(
+            color=color, accent=accent, text_color=text_color,
+            underline=underline, image=image, background=background,
+            defaults=defaults, config_path=config_path, theme_dir=theme_dir,
+        )
+
+    problems = verify()
+    if not problems:
+        return []
+
+    updates: dict[str, str | None] = {
+        "GRUB_THEME": theme_path,
+        "GRUB_BACKGROUND": "",
+    }
+    try:
+        defaults_text = defaults.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        defaults_text = ""
+    if re.search(r'(?m)^GRUB_TERMINAL\s*=\s*"?console"?\s*$', defaults_text):
+        updates["GRUB_TERMINAL"] = None
+        updates["GRUB_TERMINAL_OUTPUT"] = "gfxterm"
+    _update_grub_defaults(defaults, updates)
+    _write_grub_dropin(theme_path)
+
+    if _verify_grub_theme(
+        theme_dir, color=color, accent=accent, text_color=text_color,
+        underline=underline, image=image, background=background,
+    ):
+        repair_image = image
+        if image:
+            source = Path(image)
+            if not source.is_file():
+                fallback = theme_dir / ("background" + source.suffix.lower())
+                repair_image = str(fallback) if fallback.is_file() else None
+        _write_theme(
+            theme_dir, color=color, accent=accent, text_color=text_color,
+            underline=underline, image=repair_image, background=background,
+        )
+
+    completed = subprocess.run(
+        [binary, "-o", str(config_path)], capture_output=True, text=True,
+    )
+    if completed.returncode == 0:
+        _flatten_grub_submenus(config_path, flatten=flatten)
+        _strip_distro_background(config_path)
+    for stale_cache in config_path.parent.glob(".background_cache.*"):
+        try:
+            stale_cache.unlink()
+        except OSError:
+            pass
+    return verify()
+
+
 def apply_system_appearance(payload: dict) -> str:
     defaults = grub_defaults_path()
     if not defaults.is_file():
@@ -896,13 +1286,16 @@ def apply_system_appearance(payload: dict) -> str:
     _hex_rgb(accent)
     text_color = str(payload.get("text", DEFAULT_GRUB_TEXT))
     _hex_rgb(text_color)
+    background = str(payload.get("background", "color")).strip().lower()
+    if background not in {"color", "image", "accent"}:
+        raise ValueError("Modo de fondo no válido")
     underline = payload.get("underline", False)
     if not isinstance(underline, bool):
         raise ValueError("Opción de subrayado no válida")
     submenu = payload.get("submenu", True)
     if not isinstance(submenu, bool):
         raise ValueError("Opción de submenús no válida")
-    image = payload.get("background_image")
+    image = payload.get("background_image") if background == "image" else None
     if image is not None:
         if not isinstance(image, str):
             raise ValueError("Ruta de imagen no válida")
@@ -924,8 +1317,14 @@ def apply_system_appearance(payload: dict) -> str:
         ):
             raise ValueError("El archivo no contiene una imagen TGA válida")
 
+    theme_dir = grub_theme_dir()
+    theme_path = str(theme_dir / "theme.txt")
+    dropin = grub_defaults_dropin_path()
+    snapshot_paths = [defaults, config_path, theme_dir]
+    if dropin.parent.is_dir():
+        snapshot_paths.append(dropin)
     system_snapshot(payload.get("uid", invoking_uid()), "Personalización de GRUB",
-                    [defaults, config_path, grub_theme_dir()])
+                    snapshot_paths)
     lines = defaults.read_text(encoding="utf-8", errors="replace").splitlines()
     def set_value(key: str, value: str) -> None:
         nonlocal lines
@@ -968,59 +1367,11 @@ def apply_system_appearance(payload: dict) -> str:
         set_value("GRUB_TERMINAL_OUTPUT", "gfxterm")
     atomic_write(defaults, "\n".join(lines) + "\n")
 
-    theme_dir = grub_theme_dir()
-    theme_dir.mkdir(parents=True, exist_ok=True)
-    selected_image = None
-    image_line = ""
-    if image:
-        source = Path(image).resolve()
-        selected_image = "background" + source.suffix.lower()
-        shutil.copy2(source, theme_dir / selected_image)
-        image_line = f'desktop-image: "{selected_image}"\n'
-    for extension in ("png", "jpg", "jpeg", "tga"):
-        candidate = theme_dir / f"background.{extension}"
-        if candidate.name != selected_image and candidate.exists():
-            candidate.unlink()
-    underline_files = list(theme_dir.glob("underline_*.png"))
-    for stale in underline_files:
-        try:
-            stale.unlink()
-        except OSError:
-            pass
-    selected_style = ""
-    if underline:
-        # Sólo el borde inferior (_s): GRUB lo escala en horizontal y dibuja
-        # una línea bajo la entrada seleccionada.
-        write_solid_png(theme_dir / "underline_s.png", accent)
-        selected_style = "underline_*.png"
-    theme_text = (
-        # El título superior hereda el color del texto para que no quede
-        # invisible sobre fondos oscuros (GRUB lo pinta negro por defecto).
-        f'title-color: "{text_color.upper()}"\n'
-        'title-font: "DejaVu Sans Bold 16"\n'
-        f'desktop-color: "{color.upper()}"\n'
-        f"{image_line}"
-        '+ boot_menu {\n'
-        '  left = 20%\n  top = 20%\n  width = 60%\n  height = 60%\n'
-        f'  item_color = "{text_color.upper()}"\n'
-        f'  selected_item_color = "{accent.upper()}"\n'
-        f'  selected_item_pixmap_style = "{selected_style}"\n'
-        '  icon_width = 24\n  icon_height = 24\n'
-        '  item_height = 28\n  item_spacing = 6\n'
-        '  item_font = "DejaVu Sans Regular 14"\n'
-        '}\n'
-        '+ label {\n'
-        '  id = "__timeout__"\n'
-        '  text = "Arranca en %d s"\n'
-        '  color = "#A0A8B8"\n'
-        '  align = "center"\n'
-        '  left = 0\n  top = 88%\n'
-        '  width = 100%\n  height = 10%\n'
-        '}\n'
+    _write_theme(
+        theme_dir, color=color, accent=accent, text_color=text_color,
+        underline=underline, image=image, background=background,
     )
-    atomic_write(theme_dir / "theme.txt", theme_text)
     lines = defaults.read_text(encoding="utf-8", errors="replace").splitlines()
-    theme_path = str(theme_dir / "theme.txt")
     result, replaced = [], False
     for line in lines:
         if line.startswith("GRUB_THEME="):
@@ -1032,6 +1383,14 @@ def apply_system_appearance(payload: dict) -> str:
     if not replaced:
         result.append(f'GRUB_THEME="{theme_path}"')
     atomic_write(defaults, "\n".join(result) + "\n")
+    # Desactiva cualquier fondo predeterminado de la distribución
+    # (p. ej. 05_debian_theme/desktop-base en Debian/Ubuntu). Un
+    # GRUB_BACKGROUND vacío pero definido hace que esos scripts no
+    # apliquen su imagen y solo se use el tema propio (color o imagen).
+    lines = defaults.read_text(encoding="utf-8", errors="replace").splitlines()
+    set_value("GRUB_BACKGROUND", "")
+    atomic_write(defaults, "\n".join(lines) + "\n")
+    _write_grub_dropin(theme_path)
 
     completed = subprocess.run(
         [binary, "-o", str(config_path)],
@@ -1043,6 +1402,25 @@ def apply_system_appearance(payload: dict) -> str:
             f"{Path(binary).name} falló ({completed.returncode}): {detail[-2000:]}"
         )
     _flatten_grub_submenus(config_path, flatten=not submenu)
+    _strip_distro_background(config_path)
+    for stale_cache in config_path.parent.glob(".background_cache.*"):
+        try:
+            stale_cache.unlink()
+        except OSError:
+            pass
+    remaining = _ensure_grub_applied(
+        defaults=defaults, config_path=config_path, binary=binary,
+        theme_dir=theme_dir, color=color, accent=accent,
+        text_color=text_color, underline=underline, image=image,
+        flatten=not submenu, background=background,
+    )
+    if remaining:
+        return (
+            "GRUB actualizado, pero la verificación final detectó desviaciones "
+            "que no se pudieron corregir automáticamente: "
+            + "; ".join(remaining)
+            + ". Revisa /etc/default/grub y vuelve a aplicar."
+        )
     return "GRUB actualizado. Reinicia para ver los cambios."
 
 
@@ -1146,6 +1524,7 @@ def restore_system_snapshot(uid: int, snapshot: str) -> str:
     theme_root = grub_theme_dir().parent.resolve()
     allowed = {
         grub_defaults_path().resolve(),
+        grub_defaults_dropin_path().resolve(),
         grub_cfg_path().resolve(),
         PLYMOUTH_CONFIG.resolve(),
     }
@@ -1291,11 +1670,11 @@ class GrubPage(Page):
         layout.setSpacing(14)
         layout.addWidget(page_title("Personalizar GRUB"))
         layout.addWidget(hint(
-            "Fondo sólido o imagen, resolución del menú, color del texto y "
-            "del título, color del acento, subrayado de la entrada "
-            "seleccionada y agrupación de entradas. Al aplicar, el sistema "
-            "pedirá autenticación de administrador. Los cambios se ven al "
-            "reiniciar."
+            "Fondo sólido, imagen o color de acento, resolución del menú, "
+            "color del texto y del título, color del acento, subrayado de la "
+            "entrada seleccionada y agrupación de entradas. Al aplicar, el "
+            "sistema pedirá autenticación de administrador. Los cambios se "
+            "ven al reiniciar."
         ))
         box = QGroupBox("Apariencia y menú")
         grid = QGridLayout(box)
@@ -1317,6 +1696,7 @@ class GrubPage(Page):
         self.background_mode = QComboBox()
         self.background_mode.addItem("Color sólido", "color")
         self.background_mode.addItem("Imagen", "image")
+        self.background_mode.addItem("Color de acento", "accent")
         grid.addWidget(self.background_mode, 2, 1)
         self.color_button = QPushButton()
         self.color_button.clicked.connect(self.pick_color)
@@ -1327,6 +1707,13 @@ class GrubPage(Page):
         self.image_label = QLabel("No se ha seleccionado una imagen.")
         self.image_label.setObjectName("hint")
         grid.addWidget(self.image_label, 4, 1)
+        self.accent_hint = hint(
+            "El fondo usará el color de acento y se desactivarán los fondos "
+            "genéricos de la distribución y el resaltado secundario del "
+            "listado de arranque."
+        )
+        self.accent_hint.setVisible(False)
+        grid.addWidget(self.accent_hint, 4, 1)
         self.background_mode.currentIndexChanged.connect(self.update_background)
 
         grid.addWidget(QLabel("Color de acento:"), 5, 0)
@@ -1420,10 +1807,13 @@ class GrubPage(Page):
             self.image_label.setText(Path(filename).name)
 
     def update_background(self):
-        image = self.background_mode.currentData() == "image"
-        self.color_button.setVisible(not image)
+        mode = self.background_mode.currentData()
+        image = mode == "image"
+        accent = mode == "accent"
+        self.color_button.setVisible(mode == "color")
         self.image_button.setVisible(image)
         self.image_label.setVisible(image)
+        self.accent_hint.setVisible(accent)
 
     def apply(self):
         mode = self.resolution.currentData()
@@ -1443,6 +1833,7 @@ class GrubPage(Page):
             {"mode": mode, "color": self.color,
              "accent": self.accent_color,
              "text": self.text_color,
+             "background": self.background_mode.currentData(),
              "underline": self.underline.isChecked(),
              "background_image": image,
              "submenu": self.submenu.currentData()},
@@ -1491,6 +1882,34 @@ class GrubPage(Page):
             existing = self.warning.text().strip()
             self.warning.setText(f"{existing} {note}".strip() if existing else note)
             self.warning.setVisible(True)
+        background = state.get("background")
+        if background not in {"color", "image", "accent"}:
+            if state.get("image"):
+                background = "image"
+            elif (
+                state.get("color") and state.get("accent")
+                and state["color"].upper() == state["accent"].upper()
+            ):
+                background = "accent"
+            else:
+                background = "color"
+        if (grub_theme_dir() / "theme.txt").is_file() and state.get("color"):
+            issues = verify_grub_appearance(
+                color=state["color"],
+                accent=state.get("accent") or DEFAULT_ACCENT,
+                text_color=state.get("text") or DEFAULT_GRUB_TEXT,
+                underline=bool(state.get("underline")),
+                image=state.get("image"),
+                background=background,
+            )
+            if issues:
+                note = (
+                    "Configuración de GRUB fuera de lo esperado (se corregirá "
+                    "al pulsar Aplicar): " + "; ".join(issues) + "."
+                )
+                existing = self.warning.text().strip()
+                self.warning.setText(f"{existing} {note}".strip() if existing else note)
+                self.warning.setVisible(True)
         if state.get("color"):
             self.set_color(state["color"])
         if state.get("accent"):
@@ -1498,16 +1917,22 @@ class GrubPage(Page):
         if state.get("text"):
             self.set_text(state["text"])
         self.underline.setChecked(bool(state.get("underline")))
-        if state.get("image"):
-            self.background_mode.setCurrentIndex(self.background_mode.findData("image"))
+        self.background_mode.setCurrentIndex(
+            self.background_mode.findData(background)
+        )
+        if background == "image" and state.get("image"):
             image = grub_theme_dir() / state["image"]
             if image.is_file():
                 self.image_path = str(image)
                 self.image_label.setText(image.name)
-        else:
-            self.background_mode.setCurrentIndex(self.background_mode.findData("color"))
+        self.update_background()
+        background_label = {
+            "color": "color sólido",
+            "image": "imagen",
+            "accent": "color de acento",
+        }.get(background, background)
         self.status.setText(
-            f"Resolución: {current} · "
+            f"Resolución: {current} · Fondo: {background_label} · "
             f"Entradas: {'submenús' if state.get('submenu') else 'lista completa'} · "
             f"Acento: {self.accent_color} · Texto: {self.text_color}"
         )
@@ -1516,7 +1941,7 @@ class GrubPage(Page):
     def grub_status():
         result = {"gfxmode": None, "submenu": True,
                   "color": None, "image": None, "accent": None,
-                  "text": None, "underline": False}
+                  "text": None, "underline": False, "background": None}
         defaults = grub_defaults_path()
         if defaults.is_file():
             text = defaults.read_text(encoding="utf-8", errors="replace")
@@ -1538,6 +1963,15 @@ class GrubPage(Page):
         theme = grub_theme_dir() / "theme.txt"
         if theme.is_file():
             text = theme.read_text(encoding="utf-8", errors="replace")
+            custom_background = re.search(
+                r"(?m)^\s*#\s*customizer-background\s*:\s*([a-z]+)", text
+            )
+            custom_color = re.search(
+                r"(?m)^\s*#\s*customizer-color\s*:\s*(#[0-9a-fA-F]{6})", text
+            )
+            custom_accent = re.search(
+                r"(?m)^\s*#\s*customizer-accent\s*:\s*(#[0-9a-fA-F]{6})", text
+            )
             color = re.search(
                 r'(?m)^\s*desktop-color\s*[=:]\s*"(#[0-9a-fA-F]{6})"', text
             )
@@ -1553,11 +1987,17 @@ class GrubPage(Page):
             image = re.search(
                 r'(?m)^\s*desktop-image\s*[=:]\s*"([^"]+)"', text
             )
-            result["color"] = color.group(1).upper() if color else None
-            result["accent"] = accent.group(1).upper() if accent else None
+            color_match = custom_color or color
+            accent_match = custom_accent or accent
+            result["color"] = color_match.group(1).upper() if color_match else None
+            result["accent"] = (
+                accent_match.group(1).upper() if accent_match else None
+            )
             result["text"] = item_text.group(1).upper() if item_text else None
             result["underline"] = bool(pixmap and "underline" in pixmap.group(1))
             result["image"] = image.group(1) if image else None
+            if custom_background:
+                result["background"] = custom_background.group(1).lower()
         return result
 
 
