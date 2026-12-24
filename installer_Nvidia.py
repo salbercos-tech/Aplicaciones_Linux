@@ -30,6 +30,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
+import xml.etree.ElementTree as ET
 
 # --------------------------------------------------------------------------
 #  Constantes
@@ -341,6 +343,7 @@ def packages_for_debian(branch):
 
 # ------------------------------- Fedora -----------------------------------
 def _rpmfusion_repo_ids():
+    """Devuelve solo secciones .repo que apuntan de verdad a rpmfusion.org."""
     ids = []
     d = "/etc/yum.repos.d"
     try:
@@ -348,12 +351,30 @@ def _rpmfusion_repo_ids():
     except OSError:
         return ids
     for name in names:
-        if "rpmfusion" not in name.lower():
+        if not name.endswith(".repo"):
             continue
+        sections = {}
+        current = None
         for line in read_text(os.path.join(d, name)).splitlines():
-            m = re.match(r"^\s*\[([^\]]+)\]\s*$", line)
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", ";")):
+                continue
+            m = re.match(r"^\[([^\]]+)\]\s*$", stripped)
             if m:
-                ids.append(m.group(1))
+                current = m.group(1).strip()
+                sections.setdefault(current, [])
+                continue
+            if current is not None and re.match(
+                    r"^(?:baseurl|metalink|mirrorlist)\s*=", stripped,
+                    re.IGNORECASE):
+                sections[current].append(stripped)
+        for section, lines in sections.items():
+            if any(re.search(
+                    r"(?:https?:)?//(?:[A-Za-z0-9-]+\.)*rpmfusion\.org"
+                    r"(?:[/\s]|$)", value, re.IGNORECASE)
+                   for value in lines):
+                if section not in ids:
+                    ids.append(section)
     return ids
 
 
@@ -605,95 +626,201 @@ def find_driver(branch, items=None):
 # --------------------------------------------------------------------------
 #  Preparación de repositorios
 # --------------------------------------------------------------------------
+_DEBIAN_ARCHIVE_HOST_RE = re.compile(
+    r"^(?:deb|ftp\d*(?:\.[a-z]{2})?)\.debian\.org$")
+
+
+def _apt_url_parts(token):
+    """Analiza una URL de APT sin dejar que el userinfo engañe al host."""
+    token = (token or "").strip()
+    if not token or any(char.isspace() for char in token):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(token)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https", "ftp"):
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return parsed, scheme, host
+
+
 def _is_official_uri(token, family):
-    m = re.match(r"^(?:https?|ftp)://([^/\s]+)", token.strip())
-    if not m:
+    """Solo acepta hosts oficiales reales de Debian o Ubuntu."""
+    parts = _apt_url_parts(token)
+    if not parts:
         return False
-    host = m.group(1).lower()
+    _, _, host = parts
     if family == "ubuntu":
-        return (host == "archive.ubuntu.com" or host.endswith(".ubuntu.com")
-                or host.startswith(("es.", "countries.")))
-    return host == "deb.debian.org" or host.endswith(".debian.org")
+        return host == "ubuntu.com" or host.endswith(".ubuntu.com")
+    if family == "debian":
+        return (host == "security.debian.org"
+                or bool(_DEBIAN_ARCHIVE_HOST_RE.match(host)))
+    return False
+
+
+def _is_debian_security_uri(token):
+    parts = _apt_url_parts(token)
+    if not parts:
+        return False
+    parsed, _, host = parts
+    if host == "security.debian.org":
+        return True
+    if host == "deb.debian.org" or _DEBIAN_ARCHIVE_HOST_RE.match(host):
+        path = parsed.path or ""
+        return path == "/debian-security" \
+            or path.startswith("/debian-security/")
+    return False
+
+
+def _is_security_suite(suite):
+    return suite.lower().endswith("-security")
+
+
+def _deb822_enabled(value):
+    return value.strip().lower() not in ("no", "false", "0")
+
+
+def _parse_apt_list_line(line):
+    """Devuelve (tipo, índice_uri, tokens) para una entrada activa."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "#" in stripped:
+        return None
+    tokens = stripped.split()
+    if not tokens or tokens[0] not in ("deb", "deb-src"):
+        return None
+    index = 1
+    if index < len(tokens) and tokens[index].startswith("["):
+        while index < len(tokens) and not tokens[index].endswith("]"):
+            index += 1
+        index += 1
+    if index >= len(tokens):
+        return None
+    return tokens[0], index, tokens
+
+
+def _fold_deb822(lines):
+    fields = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith((" ", "\t")):
+            i += 1
+            continue
+        match = re.match(r"^([A-Za-z-]+):\s*(.*)$", line)
+        if not match:
+            i += 1
+            continue
+        key = match.group(1).lower()
+        value = match.group(2).strip()
+        start = i
+        i += 1
+        while i < len(lines) and lines[i].startswith((" ", "\t")):
+            value += " " + lines[i].strip()
+            i += 1
+        fields.append([key, value, start, i])
+    return fields
 
 
 def _enable_deb822(text, components, family):
-    stanzas, cur = [], []
-    for line in text.splitlines():
-        if line.strip() == "":
-            stanzas.append(cur)
-            cur = []
-        else:
-            cur.append(line)
-    stanzas.append(cur)
-
+    chunks = re.split(r"(\n[ \t]*\n)", text)
     changed = False
-    for st in stanzas:
-        if not st:
+    out = []
+    for chunk in chunks:
+        if not chunk or re.fullmatch(r"\n[ \t]*\n", chunk):
+            out.append(chunk)
             continue
-        keys = {}
-        for i, line in enumerate(st):
-            if line.startswith((" ", "\t")):
+        lines = chunk.splitlines()
+        fields = _fold_deb822(lines)
+        if not fields:
+            out.append(chunk)
+            continue
+        keys = {field[0]: field for field in fields}
+        uris = keys.get("uris", [None, "", 0, 0])[1]
+        uri_tokens = uris.split()
+        # Si la estrofa mezcla un host oficial con otro de terceros, no se toca.
+        if not uri_tokens or not all(_is_official_uri(token, family)
+                                     for token in uri_tokens):
+            out.append(chunk)
+            continue
+        if family == "debian":
+            suites = keys.get("suites", [None, "", 0, 0])[1].split()
+            if any(_is_debian_security_uri(token) for token in uri_tokens) \
+                    or any(_is_security_suite(suite) for suite in suites):
+                out.append(chunk)
                 continue
-            m = re.match(r"^([A-Za-z-]+):\s*(.*)$", line)
-            if m:
-                keys.setdefault(m.group(1).lower(), (i, m.group(2)))
-        uris = keys.get("uris", (None, ""))[1]
-        if not any(_is_official_uri(t, family) for t in uris.split()):
+        enabled = keys.get("enabled", [None, "yes", 0, 0])[1]
+        if not _deb822_enabled(enabled):
+            out.append(chunk)
             continue
-        # En Debian el repo de seguridad solo publica main.
-        if "security" in uris and family == "debian":
+        types = keys.get("types", [None, "deb", 0, 0])[1].lower().split()
+        if "deb" not in types:
+            out.append(chunk)
             continue
-        enabled = keys.get("enabled", (None, "yes"))[1].strip().lower()
-        if enabled == "no":
-            continue
-        if "components" in keys:
-            i, val = keys["components"]
-            parts = val.split()
-            missing = [c for c in components if c not in parts]
+        comp_field = keys.get("components")
+        if comp_field:
+            parts = comp_field[1].split()
+            missing = [item for item in components if item not in parts]
             if missing:
-                st[i] = "Components: " + " ".join(parts + missing)
+                lines[comp_field[2]:comp_field[3]] = [
+                    "Components: " + " ".join(parts + missing)]
                 changed = True
         else:
-            idx = keys.get("suites", (0, ""))[0] + 1
-            st.insert(idx, "Components: " + " ".join(components))
+            suites = keys.get("suites")
+            index = suites[3] if suites else len(lines)
+            lines.insert(index, "Components: " + " ".join(components))
             changed = True
-    return "\n\n".join("\n".join(s) for s in stanzas).rstrip() + "\n", changed
+        new_chunk = "\n".join(lines)
+        if chunk.endswith("\n"):
+            new_chunk += "\n"
+        out.append(new_chunk)
+    return "".join(out), changed
 
 
 CDROM_MARK = "desactivado por NVIDIA Installer: el CD ya no es necesario"
 
 
 def _enable_list(text, components, family):
-    out, changed = [], False
+    out = []
+    changed = False
     for line in text.splitlines():
-        s = line.strip()
-        if not s or s.startswith("#") or line.startswith((" ", "\t")):
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") \
+                or line.startswith((" ", "\t")):
             out.append(line)
             continue
-        toks = s.split()
-        if len(toks) > 1 and toks[0] in ("deb", "deb-src") \
-                and toks[1].startswith("cdrom:"):
-            out.append("# %s   # %s" % (line, CDROM_MARK))
+        tokens = stripped.split()
+        if len(tokens) > 1 and tokens[0] in ("deb", "deb-src") \
+                and tokens[1].startswith("cdrom:"):
+            out.append("# %s   # %s" % (line.strip(), CDROM_MARK))
             changed = True
             continue
-        if "#" in line or not toks or toks[0] != "deb":
+        parsed = _parse_apt_list_line(line)
+        if not parsed:
             out.append(line)
             continue
-        uri_idx = None
-        for i, t in enumerate(toks):
-            if re.match(r"^(?:https?|ftp)://", t):
-                uri_idx = i
-                break
-        if uri_idx is None or not _is_official_uri(toks[uri_idx], family):
+        kind, uri_index, tokens = parsed
+        if kind != "deb" or len(tokens) <= uri_index + 1:
             out.append(line)
             continue
-        if "security" in line and family == "debian":
+        uri = tokens[uri_index]
+        if not _is_official_uri(uri, family):
             out.append(line)
             continue
-        comps = toks[uri_idx + 2:]
-        missing = [c for c in components if c not in comps]
+        if family == "debian" and (
+                _is_debian_security_uri(uri)
+                or _is_security_suite(tokens[uri_index + 1])):
+            out.append(line)
+            continue
+        current = tokens[uri_index + 2:]
+        missing = [item for item in components if item not in current]
         if missing:
-            line = " ".join(toks + missing)
+            line = " ".join(tokens + missing)
             changed = True
         out.append(line)
     return "\n".join(out).rstrip() + "\n", changed
@@ -735,6 +862,24 @@ def enable_debian_components(stamp):
     return changed
 
 
+def _apt_error_urls(output):
+    urls = []
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(("Err:", "W:", "E:", "N:")):
+            continue
+        for url in re.findall(r"(?:https?|ftp)://[^\s'\"<>]+", stripped):
+            urls.append(url.rstrip(".,;:)"))
+    return urls
+
+
+def _apt_third_party_only_failure(output, family):
+    failed = _apt_error_urls(output)
+    if family not in ("debian", "ubuntu") or not failed:
+        return False
+    return not any(_is_official_uri(url, family) for url in failed)
+
+
 def apt_update_report():
     code, out = run(["apt-get", "update"], env=apt_env())
     for line in out.splitlines():
@@ -742,6 +887,12 @@ def apt_update_report():
         if s.startswith(("E:", "W:", "Err:", "N:", "Ign:")):
             say(line.rstrip())
     if code != 0:
+        _, is_ubuntu = debian_components_for_distro()
+        family = "ubuntu" if is_ubuntu else "debian"
+        if _apt_third_party_only_failure(out, family):
+            say("[AVISO] Fallaron algunos repositorios de terceros, pero los "
+                "índices oficiales sí se actualizaron.")
+            return 0
         say("[AVISO] «apt-get update» terminó con errores (código %d)." % code)
     return code
 
@@ -801,21 +952,57 @@ def ensure_fedora_repos(stamp):
 
 
 def _enable_pacman_repo(text, repo):
-    """Activa [repo] en pacman.conf (lo descomenta o lo añade)."""
-    if re.search(r"^\s*\[%s\]\s*$" % re.escape(repo), text, re.MULTILINE):
-        return text, False
-    pattern = re.compile(r"^#\s*\[%s\]\s*$" % re.escape(repo), re.MULTILINE)
-    m = pattern.search(text)
-    if m:
-        text = text[:m.start()] + "[%s]" % repo + text[m.end():]
-        tail = text[m.start():]
-        tail, n = re.subn(
-            r"^#\s*Include\s*=\s*/etc/pacman\.d/mirrorlist",
-            "Include = /etc/pacman.d/mirrorlist", tail, count=1,
-            flags=re.MULTILINE)
-        return text[:m.start()] + tail, True
-    text = text.rstrip() + "\n\n[%s]\nInclude = /etc/pacman.d/mirrorlist\n" % repo
-    return text, True
+    """Activa [repo] en pacman.conf sin tocar secciones personalizadas."""
+    lines = text.splitlines()
+    changed = False
+    start = None
+    pattern = re.compile(r"^\s*#?\s*\[%s\]\s*$" % re.escape(repo))
+    for index, line in enumerate(lines):
+        if pattern.match(line):
+            if line.lstrip().startswith("#"):
+                lines[index] = "[%s]" % repo
+                changed = True
+            start = index
+            break
+    if start is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines += ["[%s]" % repo, "Include = /etc/pacman.d/mirrorlist"]
+        start = len(lines) - 2
+        changed = True
+
+    end = len(lines)
+    for index in range(start + 1, len(lines)):
+        if re.match(r"^\s*\[.+\]\s*$", lines[index]):
+            end = index
+            break
+
+    include_index = None
+    active_source = False
+    for index in range(start + 1, end):
+        active = lines[index].lstrip()
+        if active.startswith(("Server", "Include")):
+            active_source = True
+        if re.match(r"^\s*#?\s*Include\s*=\s*/etc/pacman\.d/mirrorlist",
+                    lines[index]):
+            include_index = index
+    if active_source:
+        # La sección ya tiene su propia fuente (posible mirror personalizado):
+        # no se añade ni se descomenta nada más.
+        pass
+    elif include_index is not None:
+        if lines[include_index].lstrip().startswith("#"):
+            lines[include_index] = "Include = /etc/pacman.d/mirrorlist"
+            changed = True
+    else:
+        lines.insert(end, "Include = /etc/pacman.d/mirrorlist")
+        changed = True
+    return "\n".join(lines).rstrip() + "\n", changed
+
+
+def _pacman_repo_active(text, repo):
+    return bool(re.search(r"^\s*\[%s\]\s*$" % re.escape(repo), text,
+                          re.MULTILINE))
 
 
 def ensure_arch_repos(stamp):
@@ -841,28 +1028,78 @@ def ensure_arch_repos(stamp):
     stream(["pacman", "-Sy", "--noconfirm"])
 
 
-def _suse_nvidia_repo_state():
-    """Devuelve (alias, habilitado) del primer repositorio NVIDIA, o (None, False)."""
-    code, out = run(["zypper", "--non-interactive", "lr"],
+def _suse_repos():
+    """Devuelve {alias: {name, enabled, url}} de los repositorios de zypper."""
+    code, out = run(["zypper", "--non-interactive", "--xmlout", "lr"],
                     env=_env(lang_c=True), timeout=120)
     if code != 0:
-        return None, False
-    for line in out.splitlines():
-        if "|" not in line:
+        return {}
+    start = out.find("<?xml")
+    end = out.rfind("</stream>")
+    if start < 0 or end < 0:
+        return {}
+    try:
+        root = ET.fromstring(out[start:end + len("</stream>")])
+    except ET.ParseError:
+        return {}
+    repos = {}
+    for repo in root.iter("repo"):
+        alias = repo.get("alias")
+        if not alias:
             continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 4:
-            continue
-        alias, name, enabled = parts[1], parts[2], parts[3]
-        if "nvidia" not in (alias + " " + name).lower():
-            continue
-        return alias, enabled.lower().startswith(("sí", "si", "yes", "ja"))
+        repos[alias] = {
+            "name": repo.get("name") or "",
+            "enabled": repo.get("enabled") == "1",
+            "url": (repo.findtext("url") or "").strip(),
+        }
+    return repos
+
+
+def _is_official_nvidia_repo_url(url):
+    """Solo el repositorio oficial de openSUSE en download.nvidia.com."""
+    try:
+        parsed = urllib.parse.urlsplit((url or "").strip())
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower().rstrip(".")
+        if scheme not in ("http", "https"):
+            return False
+        if parsed.username is not None or parsed.password is not None:
+            return False
+    except ValueError:
+        return False
+    if host != "download.nvidia.com":
+        return False
+    path = parsed.path or ""
+    return path == "/opensuse" or path.startswith("/opensuse/")
+
+
+def _suse_nvidia_repo_state(repos=None):
+    """Devuelve (alias, habilitado) del repositorio NVIDIA oficial, o (None, False)."""
+    if repos is None:
+        repos = _suse_repos()
+    matches = [(alias, info) for alias, info in repos.items()
+               if _is_official_nvidia_repo_url(info.get("url", ""))]
+    for alias, info in matches:
+        if info.get("enabled"):
+            return alias, True
+    if matches:
+        return matches[0][0], False
     return None, False
 
 
 def _suse_nvidia_repo_present():
     alias, enabled = _suse_nvidia_repo_state()
     return bool(alias) and enabled
+
+
+def _unique_suse_alias(repos, base):
+    alias = base
+    index = 1
+    while alias in repos:
+        alias = ("%s-official" % base if index == 1
+                 else "%s-official-%d" % (base, index))
+        index += 1
+    return alias
 
 
 def _suse_repo_candidates():
@@ -884,7 +1121,8 @@ def _suse_repo_candidates():
 def ensure_suse_repos(stamp):
     if not shutil.which("zypper"):
         raise RuntimeError("No se encontró zypper.")
-    alias, enabled = _suse_nvidia_repo_state()
+    repos = _suse_repos()
+    alias, enabled = _suse_nvidia_repo_state(repos)
     if alias:
         if enabled:
             say("El repositorio NVIDIA ya está configurado y habilitado.")
@@ -893,16 +1131,17 @@ def ensure_suse_repos(stamp):
             stream(["zypper", "--non-interactive", "modifyrepo", "-e", alias],
                    env=_env(lang_c=True))
     else:
+        new_alias = _unique_suse_alias(repos, "nvidia")
         errors = []
         for url in _suse_repo_candidates():
             say("Añadiendo repositorio NVIDIA: %s" % url)
             code, out = run(["zypper", "--non-interactive", "--gpg-auto-import-keys",
                              "addrepo", "--refresh", "--name", "NVIDIA", url,
-                             "nvidia"], env=_env(lang_c=True), timeout=180)
+                             new_alias], env=_env(lang_c=True), timeout=180)
             if code == 0:
                 break
             errors.append(_tail(out, 6))
-            run(["zypper", "--non-interactive", "removerepo", "nvidia"],
+            run(["zypper", "--non-interactive", "removerepo", new_alias],
                 env=_env(lang_c=True))
         else:
             raise RuntimeError("No se pudo añadir el repositorio NVIDIA:\n"
@@ -1484,8 +1723,10 @@ def print_check():
                  else "NO"))
     elif family == "arch":
         text = read_text("/etc/pacman.conf")
-        print("extra:           %s" % ("sí" if "[extra]" in text else "NO"))
-        print("multilib:        %s" % ("sí" if "[multilib]" in text else "NO"))
+        print("extra:           %s"
+              % ("sí" if _pacman_repo_active(text, "extra") else "NO"))
+        print("multilib:        %s"
+              % ("sí" if _pacman_repo_active(text, "multilib") else "NO"))
     elif family == "suse":
         print("Repo NVIDIA:     %s"
               % ("sí" if _suse_nvidia_repo_present() else "NO"))

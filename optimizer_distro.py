@@ -58,6 +58,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
@@ -347,14 +348,103 @@ def apt_source_files():
     return files
 
 
+_DEBIAN_ARCHIVE_HOST_RE = re.compile(
+    r"^(?:deb|ftp\d*(?:\.[a-z]{2})?)\.debian\.org$")
+
+
+def _apt_url_parts(token):
+    """Analiza una URL de APT sin dejar que el userinfo engañe al host."""
+    token = (token or "").strip()
+    if not token or any(char.isspace() for char in token):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(token)
+        scheme = parsed.scheme.lower()
+        if scheme not in ("http", "https", "ftp"):
+            return None
+        if parsed.username is not None or parsed.password is not None:
+            return None
+        host = (parsed.hostname or "").lower().rstrip(".")
+    except ValueError:
+        return None
+    if not host:
+        return None
+    return parsed, scheme, host
+
+
 def _is_official_uri(token, family):
-    match = re.match(r"^(?:https?|ftp)://([^/\s]+)", token.strip())
-    if not match:
+    """Solo acepta hosts oficiales reales de Debian o Ubuntu."""
+    parts = _apt_url_parts(token)
+    if not parts:
         return False
-    host = match.group(1).lower()
+    _, _, host = parts
     if family == "ubuntu":
-        return host.endswith("ubuntu.com")
-    return host == "deb.debian.org" or host.endswith(".debian.org")
+        return host == "ubuntu.com" or host.endswith(".ubuntu.com")
+    if family == "debian":
+        return (host == "security.debian.org"
+                or bool(_DEBIAN_ARCHIVE_HOST_RE.match(host)))
+    return False
+
+
+def _is_debian_security_uri(token):
+    parts = _apt_url_parts(token)
+    if not parts:
+        return False
+    parsed, _, host = parts
+    if host == "security.debian.org":
+        return True
+    if host == "deb.debian.org" or _DEBIAN_ARCHIVE_HOST_RE.match(host):
+        path = parsed.path or ""
+        return path == "/debian-security" \
+            or path.startswith("/debian-security/")
+    return False
+
+
+def _is_security_suite(suite):
+    return suite.lower().endswith("-security")
+
+
+def _deb822_enabled(value):
+    return value.strip().lower() not in ("no", "false", "0")
+
+
+def _is_rewritable_apt_uri(token, family):
+    """Indica si el URI pertenece a un mirror oficial que sí se puede cambiar."""
+    parts = _apt_url_parts(token)
+    if not parts:
+        return False
+    parsed, scheme, host = parts
+    if scheme not in ("http", "https"):
+        return False
+    path = parsed.path or ""
+    if family == "debian":
+        if not _DEBIAN_ARCHIVE_HOST_RE.match(host):
+            return False
+        return path == "/debian" or path.startswith("/debian/")
+    if family == "ubuntu":
+        if not (host == "archive.ubuntu.com"
+                or host.endswith(".archive.ubuntu.com")):
+            return False
+        return path == "/ubuntu" or path.startswith("/ubuntu/")
+    return False
+
+
+def _parse_apt_list_line(line):
+    """Devuelve (tipo, índice_uri, tokens) para una entrada activa."""
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#") or "#" in stripped:
+        return None
+    tokens = stripped.split()
+    if not tokens or tokens[0] not in ("deb", "deb-src"):
+        return None
+    index = 1
+    if index < len(tokens) and tokens[index].startswith("["):
+        while index < len(tokens) and not tokens[index].endswith("]"):
+            index += 1
+        index += 1
+    if index >= len(tokens):
+        return None
+    return tokens[0], index, tokens
 
 
 def _fold_deb822(lines):
@@ -398,15 +488,20 @@ def _enable_deb822(text, components, family):
             continue
         keys = {field[0]: field for field in fields}
         uris = keys.get("uris", [None, "", 0, 0])[1]
-        if not any(_is_official_uri(token, family)
-                   for token in uris.split()):
+        uri_tokens = uris.split()
+        # Si la estrofa mezcla un host oficial con otro de terceros, no se toca.
+        if not uri_tokens or not all(_is_official_uri(token, family)
+                                     for token in uri_tokens):
             out.append(chunk)
             continue
-        if "security" in uris:
-            out.append(chunk)
-            continue
-        enabled = keys.get("enabled", [None, "yes", 0, 0])[1].strip().lower()
-        if enabled in ("no", "false", "0"):
+        if family == "debian":
+            suites = keys.get("suites", [None, "", 0, 0])[1].split()
+            if any(_is_debian_security_uri(token) for token in uri_tokens) \
+                    or any(_is_security_suite(suite) for suite in suites):
+                out.append(chunk)
+                continue
+        enabled = keys.get("enabled", [None, "yes", 0, 0])[1]
+        if not _deb822_enabled(enabled):
             out.append(chunk)
             continue
         types = keys.get("types", [None, "deb", 0, 0])[1].lower().split()
@@ -448,19 +543,21 @@ def _enable_list(text, components, family):
             out.append("# %s   # %s" % (line.strip(), CDROM_MARK))
             changed = True
             continue
-        if "#" in line or not tokens or tokens[0] != "deb":
+        parsed = _parse_apt_list_line(line)
+        if not parsed:
             out.append(line)
             continue
-        uri_index = None
-        for index, token in enumerate(tokens):
-            if re.match(r"^(?:https?|ftp)://", token):
-                uri_index = index
-                break
-        if uri_index is None \
-                or not _is_official_uri(tokens[uri_index], family):
+        kind, uri_index, tokens = parsed
+        if kind != "deb" or len(tokens) <= uri_index + 1:
             out.append(line)
             continue
-        if "security" in line:
+        uri = tokens[uri_index]
+        if not _is_official_uri(uri, family):
+            out.append(line)
+            continue
+        if family == "debian" and (
+                _is_debian_security_uri(uri)
+                or _is_security_suite(tokens[uri_index + 1])):
             out.append(line)
             continue
         current = tokens[uri_index + 2:]
@@ -501,34 +598,79 @@ def enable_debian_components(stamp):
     return changed
 
 
-def apt_update_report():
+def _apt_error_urls(output):
+    urls = []
+    for line in output.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith(("Err:", "W:", "E:", "N:")):
+            continue
+        for url in re.findall(r"(?:https?|ftp)://[^\s'\"<>]+", stripped):
+            urls.append(url.rstrip(".,;:)"))
+    return urls
+
+
+def _apt_third_party_only_failure(output, family):
+    failed = _apt_error_urls(output)
+    if family not in ("debian", "ubuntu") or not failed:
+        return False
+    return not any(_is_official_uri(url, family)
+                   or _is_rewritable_apt_uri(url, family)
+                   for url in failed)
+
+
+def apt_update_report(family=None):
     if DRY_RUN:
         say("[simulación] Ejecutaría apt-get update")
         return 0
+    family = family or FAMILY
     code, out = run(["apt-get", "update", "-y"], env=apt_env(),
                     timeout=900)
     for line in out.splitlines():
         if line.strip().startswith(("E:", "W:", "Err:", "N:", "Ign:")):
             say(line.rstrip())
     if code != 0:
+        if _apt_third_party_only_failure(out, family):
+            warn("Fallaron algunos repositorios de terceros, pero los "
+                 "índices oficiales sí se actualizaron.")
+            return 0
         warn("«apt-get update» terminó con errores (código %d)." % code)
     return code
 
 
-def _apt_rewrite_pattern(family):
-    if family == "ubuntu":
-        return re.compile(
-            r"https?://(?:[a-z0-9-]+\.)?archive\.ubuntu\.com/ubuntu"
-            r"(?=/|\s|$)")
-    return re.compile(
-        r"https?://(?:deb|ftp\d*(?:\.[a-z]{2})?)\.debian\.org/debian"
-        r"(?=/|\s|$)")
+def _iter_deb822_entries(text):
+    for chunk in re.split(r"\n[ \t]*\n", text):
+        fields = {field[0]: field[1]
+                  for field in _fold_deb822(chunk.splitlines())}
+        if fields:
+            yield fields
+
+
+def _apt_text_has_rewritable(text, family, kind):
+    if kind == "sources":
+        for fields in _iter_deb822_entries(text):
+            if not _deb822_enabled(fields.get("enabled", "yes")):
+                continue
+            types = fields.get("types", "deb").lower().split()
+            if "deb" not in types and "deb-src" not in types:
+                continue
+            if any(_is_rewritable_apt_uri(token, family)
+                   for token in fields.get("uris", "").split()):
+                return True
+        return False
+    for line in text.splitlines():
+        parsed = _parse_apt_list_line(line)
+        if not parsed:
+            continue
+        _, uri_index, tokens = parsed
+        if _is_rewritable_apt_uri(tokens[uri_index], family):
+            return True
+    return False
 
 
 def apt_has_rewritable(family):
-    pattern = _apt_rewrite_pattern(family)
     for path in apt_source_files():
-        if pattern.search(read_text(path)):
+        kind = "sources" if path.endswith(".sources") else "list"
+        if _apt_text_has_rewritable(read_text(path), family, kind):
             return True
     return False
 
@@ -537,44 +679,106 @@ def apt_main_suite(family):
     for path in apt_source_files():
         text = read_text(path)
         if path.endswith(".sources"):
-            for chunk in re.split(r"\n[ \t]*\n", text):
-                fields = {field[0]: field[1]
-                          for field in _fold_deb822(chunk.splitlines())}
-                uris = fields.get("uris", "")
-                if not any(_is_official_uri(token, family)
-                           for token in uris.split()):
+            for fields in _iter_deb822_entries(text):
+                if not _deb822_enabled(fields.get("enabled", "yes")):
                     continue
-                if "security" in uris:
+                types = fields.get("types", "deb").lower().split()
+                if "deb" not in types and "deb-src" not in types:
                     continue
-                suites = fields.get("suites", "").split()
+                uris = fields.get("uris", "").split()
+                if not any(_is_rewritable_apt_uri(token, family)
+                           for token in uris):
+                    continue
+                suites = [suite for suite in
+                          fields.get("suites", "").split()
+                          if not _is_security_suite(suite)]
                 if suites:
                     return suites[0]
         else:
             for line in text.splitlines():
-                stripped = line.strip()
-                if not stripped or stripped.startswith("#"):
+                parsed = _parse_apt_list_line(line)
+                if not parsed:
                     continue
-                tokens = stripped.split()
-                if not tokens or tokens[0] != "deb":
+                _, uri_index, tokens = parsed
+                if len(tokens) <= uri_index + 1:
                     continue
-                uri_index = None
-                for index, token in enumerate(tokens):
-                    if re.match(r"^(?:https?|ftp)://", token):
-                        uri_index = index
-                        break
-                if uri_index is None \
-                        or not _is_official_uri(tokens[uri_index], family):
+                if not _is_rewritable_apt_uri(tokens[uri_index], family):
                     continue
-                if "security" in line:
+                suite = tokens[uri_index + 1]
+                if _is_security_suite(suite):
                     continue
-                if len(tokens) > uri_index + 1:
-                    return tokens[uri_index + 1]
+                return suite
     return None
 
 
-def _rewrite_apt_text(text, family, new_base):
+def _rewrite_apt_uri(token, family, new_base):
+    if not _is_rewritable_apt_uri(token, family):
+        return token
+    parsed, _, _ = _apt_url_parts(token)
+    base_path = "/debian" if family == "debian" else "/ubuntu"
+    tail = (parsed.path or "")[len(base_path):]
+    rewritten = new_base.rstrip("/") + tail
+    if parsed.query:
+        rewritten += "?" + parsed.query
+    if parsed.fragment:
+        rewritten += "#" + parsed.fragment
+    return rewritten
+
+
+def _rewrite_apt_text(text, family, new_base, kind="list"):
+    """Reescribe solo URIs activos y oficiales; no toca comentarios ni terceros."""
     new_base = new_base.rstrip("/")
-    return _apt_rewrite_pattern(family).sub(new_base, text)
+    if kind == "sources":
+        chunks = re.split(r"(\n[ \t]*\n)", text)
+        out = []
+        for chunk in chunks:
+            if not chunk or re.fullmatch(r"\n[ \t]*\n", chunk):
+                out.append(chunk)
+                continue
+            lines = chunk.splitlines()
+            fields = _fold_deb822(lines)
+            keys = {field[0]: field for field in fields}
+            enabled = keys.get("enabled")
+            if enabled and not _deb822_enabled(enabled[1]):
+                out.append(chunk)
+                continue
+            types = keys.get("types", [None, "deb", 0, 0])[1].lower().split()
+            if "deb" not in types and "deb-src" not in types:
+                out.append(chunk)
+                continue
+            uris_field = keys.get("uris")
+            if not uris_field:
+                out.append(chunk)
+                continue
+            tokens = uris_field[1].split()
+            new_tokens = [_rewrite_apt_uri(token, family, new_base)
+                          for token in tokens]
+            if new_tokens == tokens:
+                out.append(chunk)
+                continue
+            lines[uris_field[2]:uris_field[3]] = [
+                "URIs: " + " ".join(new_tokens)]
+            new_chunk = "\n".join(lines)
+            if chunk.endswith("\n"):
+                new_chunk += "\n"
+            out.append(new_chunk)
+        return "".join(out)
+
+    out = []
+    for line in text.splitlines():
+        parsed = _parse_apt_list_line(line)
+        if parsed:
+            _, uri_index, tokens = parsed
+            new_uri = _rewrite_apt_uri(tokens[uri_index], family, new_base)
+            if new_uri != tokens[uri_index]:
+                tokens = list(tokens)
+                tokens[uri_index] = new_uri
+                line = " ".join(tokens)
+        out.append(line)
+    result = "\n".join(out)
+    if text.endswith("\n"):
+        result += "\n"
+    return result
 
 
 def _locale_country():
@@ -678,7 +882,8 @@ def apt_apply_mirror(family, best, stamp):
     changed = []
     for path in apt_source_files():
         text = read_text(path)
-        new_text = _rewrite_apt_text(text, family, best)
+        kind = "sources" if path.endswith(".sources") else "list"
+        new_text = _rewrite_apt_text(text, family, best, kind)
         if new_text == text:
             continue
         say("%s -> %s" % (path, best))
@@ -940,12 +1145,19 @@ def _enable_pacman_repo(text, repo):
             break
 
     include_index = None
+    active_source = False
     for index in range(start + 1, end):
+        active = lines[index].lstrip()
+        if active.startswith(("Server", "Include")):
+            active_source = True
         if re.match(r"^\s*#?\s*Include\s*=\s*/etc/pacman\.d/mirrorlist",
                     lines[index]):
             include_index = index
-            break
-    if include_index is not None:
+    if active_source:
+        # La sección ya tiene su propia fuente (posible mirror personalizado):
+        # no se añade ni se descomenta nada más.
+        pass
+    elif include_index is not None:
         if lines[include_index].lstrip().startswith("#"):
             lines[include_index] = "Include = /etc/pacman.d/mirrorlist"
             changed = True
@@ -1818,6 +2030,158 @@ def run_self_tests():
     check("Ubuntu: multiverse añadido",
           changed and "multiverse" in text)
 
+    source = "deb http://security.ubuntu.com/ubuntu noble-security main\n"
+    text, changed = _enable_list(source, UBUNTU_COMPONENTS, "ubuntu")
+    check("Ubuntu: componentes también en seguridad",
+          changed and "multiverse" in text)
+
+    source = "deb http://notubuntu.com/ubuntu noble main\n"
+    text, changed = _enable_list(source, UBUNTU_COMPONENTS, "ubuntu")
+    check("Ubuntu: dominio parecido no se confunde con oficial",
+          not changed and text == source)
+
+    source = ("deb [arch=amd64 signed-by=/usr/share/keyrings/docker.gpg] "
+              "https://download.docker.com/linux/debian bookworm stable\n")
+    text, changed = _enable_list(source, DEBIAN_COMPONENTS, "debian")
+    check("Debian: repositorio de terceros intacto",
+          not changed and text == source)
+
+    source = ("deb http://deb.debian.org/debian bookworm main\n"
+              "deb https://download.docker.com/linux/debian "
+              "bookworm stable\n")
+    text, changed = _enable_list(source, DEBIAN_COMPONENTS, "debian")
+    lines = text.splitlines()
+    check("Debian: solo se amplía la línea oficial",
+          changed and "non-free-firmware" in lines[0]
+          and lines[1] == ("deb https://download.docker.com/linux/debian "
+                           "bookworm stable"))
+
+    bad_hosts = [
+        "http://deb.debian.org@evil.example/debian",
+        "http://evil.example/debian.org",
+        "http://debian.org.evil.example/debian",
+        "http://ftp.es.debian.org.evil.example/debian",
+        "http://notdebian.org/debian",
+        "http://snapshot.debian.org/archive/debian/20240101T000000Z",
+    ]
+    check("Debian: hosts falsos rechazados",
+          all(not _is_official_uri(url, "debian") for url in bad_hosts))
+    official_debian = [
+        "http://deb.debian.org/debian",
+        "https://ftp.debian.org/debian",
+        "http://ftp.es.debian.org/debian",
+        "http://security.debian.org/debian-security",
+    ]
+    check("Debian: hosts oficiales aceptados",
+          all(_is_official_uri(url, "debian") for url in official_debian))
+
+    bad_ubuntu = [
+        "http://notubuntu.com/ubuntu",
+        "http://evilubuntu.com/ubuntu",
+        "http://ubuntu.com.evil.example/ubuntu",
+        "http://archive.ubuntu.com.evil.example/ubuntu",
+        "http://evil.example@archive.ubuntu.com/ubuntu",
+    ]
+    check("Ubuntu: hosts falsos rechazados",
+          all(not _is_official_uri(url, "ubuntu") for url in bad_ubuntu))
+    official_ubuntu = [
+        "http://archive.ubuntu.com/ubuntu",
+        "http://es.archive.ubuntu.com/ubuntu",
+        "http://security.ubuntu.com/ubuntu",
+        "http://ports.ubuntu.com/ubuntu-ports",
+    ]
+    check("Ubuntu: hosts oficiales aceptados",
+          all(_is_official_uri(url, "ubuntu") for url in official_ubuntu))
+
+    source = ("Types: deb\n"
+              "URIs: http://deb.debian.org/debian "
+              "https://download.docker.com/linux/debian\n"
+              "Suites: bookworm\n"
+              "Components: main\n")
+    text, changed = _enable_deb822(source, DEBIAN_COMPONENTS, "debian")
+    check("Debian deb822: estrofa mixta intacta",
+          not changed and text == source)
+
+    source = ("Types: deb\n"
+              "URIs: http://deb.debian.org/debian\n"
+              "Suites: bookworm\n"
+              "Components: main\n"
+              "\n"
+              "Types: deb\n"
+              "URIs: https://download.docker.com/linux/debian\n"
+              "Suites: bookworm\n"
+              "Components: stable\n")
+    text, changed = _enable_deb822(source, DEBIAN_COMPONENTS, "debian")
+    first, second = text.split("\n\n")
+    check("Debian deb822: solo se toca la estrofa oficial",
+          changed and "non-free-firmware" in first
+          and second == source.split("\n\n")[1])
+
+    source = ("Types: deb\n"
+              "URIs: http://deb.debian.org/debian-security\n"
+              "Suites: trixie-security\n"
+              "Components: main\n")
+    text, changed = _enable_deb822(source, DEBIAN_COMPONENTS, "debian")
+    check("Debian deb822: seguridad en deb.debian.org intacta",
+          not changed and text == source)
+
+    check("APT: detección de mirror ignora comentarios y terceros",
+          not _apt_text_has_rewritable(
+              "# deb http://deb.debian.org/debian bookworm main\n"
+              "deb https://download.docker.com/linux/debian "
+              "bookworm stable\n", "debian", "list")
+          and _apt_text_has_rewritable(
+              "deb http://deb.debian.org/debian bookworm main\n",
+              "debian", "list"))
+
+    source = ("# deb http://deb.debian.org/debian bookworm main\n"
+              "deb http://deb.debian.org/debian bookworm main\n"
+              "deb https://download.docker.com/linux/debian "
+              "bookworm stable\n")
+    text = _rewrite_apt_text(source, "debian",
+                             "http://ftp.es.debian.org/debian")
+    lines = text.splitlines()
+    check("Debian: mirror no toca comentarios ni terceros",
+          lines[0] == "# deb http://deb.debian.org/debian bookworm main"
+          and "ftp.es.debian.org" in lines[1]
+          and lines[2] == ("deb https://download.docker.com/linux/debian "
+                           "bookworm stable"))
+
+    source = ("Types: deb\n"
+              "URIs: http://deb.debian.org/debian\n"
+              "Suites: bookworm\n"
+              "Components: main\n"
+              "# http://deb.debian.org/debian\n"
+              "\n"
+              "Types: deb\n"
+              "URIs: https://download.docker.com/linux/debian\n"
+              "Suites: bookworm\n"
+              "Components: stable\n")
+    text = _rewrite_apt_text(source, "debian",
+                             "http://ftp.es.debian.org/debian", "sources")
+    check("Debian deb822: mirror solo en la estrofa oficial",
+          "URIs: http://ftp.es.debian.org/debian" in text
+          and "# http://deb.debian.org/debian" in text
+          and "URIs: https://download.docker.com/linux/debian" in text)
+
+    source = ("Types: deb\n"
+              "URIs: http://deb.debian.org/debian "
+              "https://download.docker.com/linux/debian\n"
+              "Suites: bookworm\n"
+              "Components: main\n")
+    text = _rewrite_apt_text(source, "debian",
+                             "http://ftp.es.debian.org/debian", "sources")
+    check("Debian deb822: mirror respeta el URI de terceros",
+          "URIs: http://ftp.es.debian.org/debian "
+          "https://download.docker.com/linux/debian" in text)
+
+    text = _rewrite_apt_text(
+        "deb http://security.ubuntu.com/ubuntu noble-security main\n",
+        "ubuntu", "http://es.archive.ubuntu.com/ubuntu")
+    check("Ubuntu: reescritura no toca seguridad",
+          "security.ubuntu.com" in text
+          and "es.archive.ubuntu.com" not in text)
+
     text = _rewrite_apt_text(
         "deb http://deb.debian.org/debian bookworm main\n",
         "debian", "http://ftp.es.debian.org/debian")
@@ -1836,6 +2200,16 @@ def run_self_tests():
     check("Ubuntu: reescritura de mirror",
           "es.archive.ubuntu.com" in text)
 
+    third_party_error = (
+        "Err:1 https://download.docker.com/linux/debian bookworm InRelease\n"
+        "  Could not resolve host\n"
+        "E: Some index files failed to download.\n")
+    check("APT: un fallo de terceros no se confunde con fallo oficial",
+          _apt_third_party_only_failure(third_party_error, "debian")
+          and not _apt_third_party_only_failure(
+              "Err:1 http://deb.debian.org/debian bookworm InRelease\n",
+              "debian"))
+
     source = ("[options]\n"
               "#ParallelDownloads = 5\n"
               "\n"
@@ -1849,6 +2223,15 @@ def run_self_tests():
     text, changed = _enable_pacman_repo(text, "extra")
     check("pacman: [extra] activado", changed and "[extra]" in text
           and "\n[extra]\nInclude = /etc/pacman.d/mirrorlist" in text)
+
+    source = ("[extra]\n"
+              "Server = https://mirror.example.invalid/$repo/os/$arch\n"
+              "\n"
+              "[custom]\n"
+              "Server = https://repo.example.invalid/\n")
+    text, changed = _enable_pacman_repo(source, "extra")
+    check("pacman: [extra] con Server propio no se modifica",
+          not changed and text == source)
 
     source = "[main]\ngpgcheck=1\n# comentario\n"
     text, changed = _set_ini_value(
