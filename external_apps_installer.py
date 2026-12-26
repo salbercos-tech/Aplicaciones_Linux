@@ -147,6 +147,9 @@ _SNAPPER_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"
 </svg>
 """
 
+_BRAVE_ORIGIN_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24"><path fill="url(#a)" d="M0 9.366c0-3.278 0-4.918.638-6.17A5.85 5.85 0 0 1 3.196.638C4.448 0 6.088 0 9.366 0h5.268c3.279 0 4.918 0 6.17.638a5.85 5.85 0 0 1 2.558 2.558C24 4.448 24 6.088 24 9.366v5.268c0 3.279 0 4.918-.638 6.17a5.85 5.85 0 0 1-2.558 2.558c-1.252.638-2.891.638-6.17.638H9.366c-3.278 0-4.918 0-6.17-.638a5.85 5.85 0 0 1-2.558-2.558C0 19.552 0 17.913 0 14.634z"/><path fill="#fff" d="M17.892 2.907c-.91.18-2.814.485-3.162.525h-.017c-.185-.04-.601-.187-.876-.282q-.21-.075-.405-.141c-.696-.237-1.213-.277-1.398-.282h-.09c-.186 0-.702.045-1.399.282-.135.045-.27.095-.404.14-.281.096-.691.243-.876.283h-.017c-.349-.04-1.517-.254-2.455-.435l-.69-.135-.445.547C2.586 7.211 2.586 8.03 2.586 8.373c0 1.105.545 1.652.876 1.974l.017.017.135.135 2.112 2.29.04.04.033.034-.017.04c-.225.546-.69 1.68-.062 2.876.393.756 1.023 1.37 1.674 1.652l.045.017v.051s-.006.045-.006.068c-.01.49.236.964.669 1.28.213.158 2.207 1.743 2.404 1.912l.073.068c.314.288.792.728 1.427.728.634 0 1.112-.44 1.426-.728l.073-.068c.191-.169 2.191-1.754 2.404-1.912.427-.31.68-.79.663-1.274v-.113l.04-.017c.651-.282 1.28-.903 1.673-1.653.63-1.201.163-2.335-.061-2.882l-.017-.04.034-.034.027-.028.012-.017 2.106-2.29c.045-.045.084-.09.13-.13l.022-.022c.326-.327.876-.869.876-1.974 0-.35 0-1.162-3.078-4.964l-.416-.502zm-2.651 15.05c-.146.106-2.28 1.793-2.494 1.985l-.084.073c-.214.197-.472.44-.68.44s-.472-.243-.68-.434l-.084-.08a122 122 0 0 0-2.494-1.985c-.123-.09-.241-.254-.196-.406l.01-.034.035-.011c1.893-.677 2.87-1.422 3.364-1.93l.05-.05.051.05c.489.508 1.472 1.253 3.365 1.93l.034.011.01.034c.04.147-.072.316-.196.406zm5.044-9.584c0 .643-.253.897-.545 1.19-.062.056-.118.118-.18.186l-1.224 1.331c-.416.451-.792.863-.887.96l-.057.061-.01.011c-.22.226-.49.502-.287.993l.045.107c.247.587.55 1.315.157 2.06-.365.693-.994 1.223-1.472 1.234h-.017c-1.381-.507-2.92-1.325-3.269-2.013v-.023l-.005-1.382 2.117-.609-.309-3.469a.81.81 0 0 1 .64-.869l2.326-.44-.663-.958-3.516.688.382 4.253-1.421.406h-.011l-1.59-.418v-.056l.382-4.185-3.516-.688-.663.959 2.32.44c.404.084.68.456.64.868l-.314 3.48 2.123.553v1.45c-.354.682-1.893 1.5-3.27 2.008H8.17c-.483-.006-1.112-.536-1.477-1.23-.393-.744-.09-1.478.157-2.059l.045-.107c.202-.485-.067-.767-.286-.993l-.012-.01s-.039-.046-.061-.063L4.423 9.75c-.062-.068-.124-.124-.18-.186-.292-.293-.545-.547-.545-1.19 0-.767 2.713-4.123 2.831-4.264l.028-.034.05.01c.242.046 2.382.463 2.674.463.242 0 .725-.169 1.242-.35l.022-.01c.124-.046.247-.085.37-.13.585-.198 1-.22 1.074-.226h.022c.079 0 .489.023 1.079.226l.393.135c.511.18.994.35 1.241.35.292 0 2.427-.412 2.674-.463l.05-.011.029.034c.118.14 2.83 3.497 2.83 4.264z"/><defs><linearGradient id="a" x1="12" x2="12" y1="0" y2="24" gradientUnits="userSpaceOnUse"><stop stop-color="#1c1c1d"/><stop offset="1"/></linearGradient></defs></svg>
+"""
+
 _GITHUB_COPILOT_PNG_B64 = (
     "iVBORw0KGgoAAAANSUhEUgAAAQAAAAEACAYAAABccqhmAACAAElEQVR42u19d5wcR7X1uVXdPbNJ"
     "qyxLsmzJOeccwNlgjAPGZDDhkQwYeMCDR04P+AiP+Mg5Y5Iz2CaDEw4YBznJtmwrWFmWVrs7Hep+"
@@ -3158,6 +3161,7 @@ BUILTIN_ICONS: dict[str, tuple[bytes, str]] = {
     "visual-studio-code.png": (base64.b64decode(_VISUAL_STUDIO_CODE_PNG_B64), ".png"),
     "hex.png": (base64.b64decode(_HEX_PNG_B64), ".png"),
     "artcraft.png": (base64.b64decode(_ARTCRAFT_PNG_B64), ".png"),
+    "brave-origin.svg": (_BRAVE_ORIGIN_SVG, ".svg"),
 }
 
 ProgressCallback = Callable[[str, int | None], None]
@@ -3225,6 +3229,8 @@ class AppEntry:
     fallback_url: str = ""
     builtin: bool = False
     extra_desktop_keys: dict[str, str] = field(default_factory=dict)
+    shell_env: dict[str, str] = field(default_factory=dict)
+    requires_root: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppEntry":
@@ -3246,6 +3252,8 @@ class AppEntry:
             fallback_url=str(data.get("fallback_url", "")),
             builtin=bool(data.get("builtin", False)),
             extra_desktop_keys=dict(data.get("extra_desktop_keys", {})),
+            shell_env=dict(data.get("shell_env", {})),
+            requires_root=bool(data.get("requires_root", False)),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -3471,40 +3479,41 @@ def get_builtin_apps() -> list[AppEntry]:
             resolver_hint="infomaniak_kdrive",
             builtin=True,
         ),
-        AppEntry(
-            id="grub-btrfs",
-            name="grub-btrfs",
-            url="https://github.com/Antynea/grub-btrfs.git",
-            description=(
-                "Integra instantáneas Btrfs en el menú de arranque GRUB y activa el demonio "
-                "grub-btrfsd. Genérico para Debian, Fedora, Arch y openSUSE."
-            ),
-            category="Sistema",
-            desktop_category="System",
-            icon="grub-btrfs.svg",
-            binary_name="grub-btrfsd",
-            desktop_id="grub-btrfs.desktop",
-            install_kind="git_make_system",
-            extra_desktop_keys={"Terminal": "true"},
-            builtin=True,
-        ),
-        AppEntry(
-            id="snapper",
-            name="Snapper",
-            url="http://snapper.io/",
-            description=(
-                "Herramienta de gestión de instantáneas Btrfs y LVM con soporte para "
-                "Debian, Fedora, Arch y derivados."
-            ),
-            category="Sistema",
-            desktop_category="System",
-            icon="snapper.svg",
-            binary_name="snapper",
-            desktop_id="snapper.desktop",
-            install_kind="system_package",
-            extra_desktop_keys={"Terminal": "true"},
-            builtin=True,
-        ),
+        # Ocultos temporalmente porque se instalan con otra aplicación:
+        # AppEntry(
+        #     id="grub-btrfs",
+        #     name="grub-btrfs",
+        #     url="https://github.com/Antynea/grub-btrfs.git",
+        #     description=(
+        #         "Integra instantáneas Btrfs en el menú de arranque GRUB y activa el demonio "
+        #         "grub-btrfsd. Genérico para Debian, Fedora, Arch y openSUSE."
+        #     ),
+        #     category="Sistema",
+        #     desktop_category="System",
+        #     icon="grub-btrfs.svg",
+        #     binary_name="grub-btrfsd",
+        #     desktop_id="grub-btrfs.desktop",
+        #     install_kind="git_make_system",
+        #     extra_desktop_keys={"Terminal": "true"},
+        #     builtin=True,
+        # ),
+        # AppEntry(
+        #     id="snapper",
+        #     name="Snapper",
+        #     url="http://snapper.io/",
+        #     description=(
+        #         "Herramienta de gestión de instantáneas Btrfs y LVM con soporte para "
+        #         "Debian, Fedora, Arch y derivados."
+        #     ),
+        #     category="Sistema",
+        #     desktop_category="System",
+        #     icon="snapper.svg",
+        #     binary_name="snapper",
+        #     desktop_id="snapper.desktop",
+        #     install_kind="system_package",
+        #     extra_desktop_keys={"Terminal": "true"},
+        #     builtin=True,
+        # ),
         AppEntry(
             id="github-copilot",
             name="GitHub Copilot",
@@ -3577,6 +3586,22 @@ def get_builtin_apps() -> list[AppEntry]:
             startup_wm_class="anomaly.hex",
             install_kind="shell_script",
             builtin=True,
+        ),
+        AppEntry(
+            id="brave-origin",
+            name="Brave Origin",
+            url="https://dl.brave.com/install.sh",
+            description="Navegador web Brave Origin centrado en privacidad y rendimiento",
+            category="Internet",
+            desktop_category="Network",
+            icon="brave-origin.svg",
+            binary_name="brave-origin",
+            desktop_id="brave-origin.desktop",
+            startup_wm_class="Brave-origin",
+            install_kind="shell_script",
+            builtin=True,
+            shell_env={"FLAVOR": "origin"},
+            requires_root=True,
         ),
         AppEntry(
             id="artcraft",
@@ -5230,21 +5255,43 @@ class AppInstaller:
         """Descarga el instalador oficial de la app y lo ejecuta como el usuario actual."""
         if not shutil.which("sh"):
             raise InstallError("No se encontró 'sh' para ejecutar el instalador oficial.")
-        self.paths.cache_dir.mkdir(parents=True, exist_ok=True)
-        script_path = self.paths.cache_dir / f"{app.id}-install.sh"
-        try:
-            report(f"Descargando el instalador oficial de {app.name}...", 0)
-            _download_file(app.url, script_path, session=session)
+        if action == "install":
+            if not shutil.which("curl"):
+                raise InstallError("No se encontró 'curl' para ejecutar el instalador oficial.")
             report(f"Ejecutando el instalador oficial de {app.name}...", None)
+            env = os.environ.copy()
+            env.update(app.shell_env)
+            shell_cmd = f"curl -fsSL {shlex.quote(app.url)} | sh"
+            if app.requires_root and os.geteuid() != 0:
+                if not shutil.which("pkexec"):
+                    raise InstallError("No se encontró 'pkexec' para solicitar permisos de administrador.")
+                env_args = [f"{k}={v}" for k, v in app.shell_env.items()]
+                cmd = ["pkexec", "env", *env_args, "sh", "-c", shell_cmd]
+            else:
+                cmd = ["sh", "-c", shell_cmd]
             proc = subprocess.run(
-                ["sh", str(script_path), action],
+                cmd,
                 capture_output=True,
                 text=True,
                 check=False,
+                env=env,
             )
-        finally:
-            if script_path.exists():
-                script_path.unlink()
+        else:
+            self.paths.cache_dir.mkdir(parents=True, exist_ok=True)
+            script_path = self.paths.cache_dir / f"{app.id}-install.sh"
+            try:
+                report(f"Descargando el instalador oficial de {app.name}...", 0)
+                _download_file(app.url, script_path, session=session)
+                report(f"Ejecutando el instalador oficial de {app.name}...", None)
+                proc = subprocess.run(
+                    ["sh", str(script_path), action],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            finally:
+                if script_path.exists():
+                    script_path.unlink()
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or f"código {proc.returncode}").strip()
             raise InstallError(f"El instalador de {app.name} falló: {detail}")
