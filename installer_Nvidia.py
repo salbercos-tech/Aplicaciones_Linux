@@ -1546,12 +1546,31 @@ def install_firmware_debian():
 
 
 def verify_nvidia_module():
-    code, out = run(["modinfo", "-k", kernel_release(), "nvidia"])
-    if code != 0:
-        raise RuntimeError("El módulo «nvidia» NO se encuentra para el kernel %s. "
-                           "No reinicies hasta revisar el registro."
-                           % kernel_release())
-    say(out.splitlines()[0] if out else "[OK] Módulo nvidia encontrado.")
+    krel = kernel_release()
+    # En Debian/Ubuntu el paquete nvidia-kernel-dkms instala los módulos
+    # como «nvidia-current» (y «nvidia-current-*»); «nvidia» solo existe
+    # como alias de modprobe, que modinfo no resuelve.
+    for name in ("nvidia", "nvidia-current"):
+        code, out = run(["modinfo", "-k", krel, name])
+        if code == 0:
+            say(out.splitlines()[0] if out else
+                "[OK] Módulo %s encontrado." % name)
+            return
+    dkms_dir = "/lib/modules/%s/updates/dkms" % krel
+    try:
+        candidates = sorted(os.listdir(dkms_dir))
+    except OSError:
+        candidates = []
+    for name in candidates:
+        if name.startswith("nvidia") and ".ko" in name:
+            path = os.path.join(dkms_dir, name)
+            code, out = run(["modinfo", "-k", krel, path])
+            if code == 0:
+                say(out.splitlines()[0] if out else
+                    "[OK] Módulo %s encontrado." % name)
+                return
+    raise RuntimeError("El módulo «nvidia» NO se encuentra para el kernel %s. "
+                       "No reinicies hasta revisar el registro." % krel)
 
 
 def build_akmods_if_needed():
