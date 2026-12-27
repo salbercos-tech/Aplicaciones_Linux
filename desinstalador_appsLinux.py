@@ -2962,8 +2962,8 @@ class CleanupDialog(QDialog):
     def _scan(self):
         cache_candidates, cache_errors = find_cache_cleanup_candidates()
         launcher_candidates, launcher_errors = find_orphaned_launcher_candidates()
-        sandbox_residues = find_orphaned_sandbox_residues()
-        launcher_candidates = list(launcher_candidates) + sandbox_residues
+        # La limpieza de este diálogo admite caché y accesos .desktop.
+        # Los residuos de Flatpak/Snap tienen otro formato y no son lanzadores.
         self.scan_ready.emit(
             cache_candidates, cache_errors, launcher_candidates, launcher_errors
         )

@@ -5373,32 +5373,6 @@ class AppInstaller:
 
         status = self.get_status(app)
 
-        # Las apps con instalador propio gestionan su entrada; no la reescribimos.
-        if app.install_kind == "shell_script" and status.state != "not_installed":
-            desktop_file = self.paths.applications_dir / _desktop_filename(app)
-            if enabled:
-                if desktop_file.is_file():
-                    return
-                report(f"Restaurando la entrada de menú de {app.name}...", None)
-                self._run_shell_installer(app, report, action="install")
-                if status.installed is not None and desktop_file.is_file():
-                    status.installed.desktop_file = str(desktop_file)
-                    self.registry.put(status.installed)
-                report(f"{app.name} añadido al menú de inicio.", 100)
-            else:
-                report(f"Quitando {app.name} del menú de inicio...", None)
-                remove_desktop_integration(
-                    self.paths,
-                    desktop_file=desktop_file if desktop_file.is_file() else None,
-                    icon_file=None,
-                    bin_symlink=None,
-                )
-                if status.installed is not None:
-                    status.installed.desktop_file = ""
-                    self.registry.put(status.installed)
-                report(f"{app.name} quitado del menú de inicio.", 100)
-            return
-
         if status.state == "managed" and status.installed is not None:
             record = status.installed
             if enabled:
@@ -6108,6 +6082,14 @@ class AppCard(QtWidgets.QFrame):
 
         self.progress_label = QtWidgets.QLabel()
         self.progress_label.setObjectName("ProgressText")
+        # Conserva el espacio del progreso para que la tarjeta no salte al instalar.
+        for widget in (self.progress_bar, self.progress_label):
+            policy = widget.sizePolicy()
+            policy.setRetainSizeWhenHidden(True)
+            policy.setHorizontalPolicy(QtWidgets.QSizePolicy.Policy.Ignored)
+            widget.setSizePolicy(policy)
+        self.progress_label.setMinimumWidth(0)
+        self.progress_label.setFixedHeight(self.progress_label.fontMetrics().height() + 4)
         self.progress_label.hide()
         root.addWidget(self.progress_label)
 
