@@ -5255,7 +5255,27 @@ class AppInstaller:
         """Descarga el instalador oficial de la app y lo ejecuta como el usuario actual."""
         if not shutil.which("sh"):
             raise InstallError("No se encontró 'sh' para ejecutar el instalador oficial.")
-        if action == "install":
+        if app.id == "hex" and action == "install":
+            # Descargar por separado evita que sh oculte un fallo de descarga.
+            self.paths.cache_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(prefix="hex-install-", dir=self.paths.cache_dir) as tmp:
+                script_path = Path(tmp) / "install.sh"
+                report("Descargando el instalador oficial de Hex...", None)
+                try:
+                    _download_file(app.url, script_path, session=session)
+                except requests.RequestException as exc:
+                    raise InstallError(f"No se pudo descargar el instalador de Hex: {exc}") from exc
+                report("Ejecutando el instalador oficial de Hex...", None)
+                env = os.environ.copy()
+                env.update(app.shell_env)
+                proc = subprocess.run(
+                    ["sh", str(script_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    env=env,
+                )
+        elif action == "install":
             if not shutil.which("curl"):
                 raise InstallError("No se encontró 'curl' para ejecutar el instalador oficial.")
             report(f"Ejecutando el instalador oficial de {app.name}...", None)
