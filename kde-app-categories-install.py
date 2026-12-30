@@ -780,6 +780,8 @@ _SYS = [
     _row("openSUSE Welcome", SYSTEM, M_ABOUT,
          "opensuse-welcome-launcher", "org-opensuse-opensuse-welcome-launcher",
          "org-opensuse-welcome", "welcome-launcher"),
+    _row("Centro de bienvenida", SYSTEM, M_ABOUT,
+         "plasma-welcome", "org-kde-plasma-welcome", "welcome-center"),
     _row("KSystemLog", SYSTEM, M_MONITORS, "ksystemlog"),
     _row("GNOME Logs", SYSTEM, M_MONITORS, "gnome-logs"),
     _row("QPS", SYSTEM, M_MONITORS, "qps"),
