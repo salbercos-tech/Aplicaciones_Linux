@@ -28,6 +28,9 @@ Qué hace
   - Los mirrors se miden en modo solo lectura: nunca se reescriben las fuentes
     de APT ni /etc/pacman.d/mirrorlist.
   - Códecs de audio y vídeo (FFmpeg, GStreamer, MP3, VA-API/VDPAU).
+  - Componentes básicos del escritorio: instala wl-clipboard (wl-copy) y
+    pipewire-alsa si faltan, y deja las carpetas de usuario con permisos
+    seguros (sin escritura para grupo u otros).
   - Copias de seguridad de todos los ficheros de configuración que se tocan en
     /var/backups/system-optimizer/<fecha>/...
 
@@ -55,7 +58,9 @@ Modos de línea de comandos
 import argparse
 import concurrent.futures
 import getpass
+import glob
 import os
+import pwd
 import re
 import shlex
 import shutil
@@ -1380,6 +1385,156 @@ def suse_ffmpeg_package():
 
 
 # --------------------------------------------------------------------------
+#  Componentes de escritorio y permisos de usuario
+# --------------------------------------------------------------------------
+WL_CLIPBOARD_PACKAGE = "wl-clipboard"
+PIPEWIRE_ALSA_PACKAGE = "pipewire-alsa"
+
+
+def wl_copy_installed():
+    return bool(shutil.which("wl-copy"))
+
+
+def pipewire_alsa_installed():
+    if os.path.exists("/usr/share/alsa/alsa.conf.d/99-pipewire-default.conf"):
+        return True
+    patterns = (
+        "/usr/lib/*/alsa-lib/libasound_module_pcm_pipewire.so",
+        "/usr/lib/alsa-lib/libasound_module_pcm_pipewire.so",
+        "/usr/lib64/*/alsa-lib/libasound_module_pcm_pipewire.so",
+        "/usr/lib64/alsa-lib/libasound_module_pcm_pipewire.so",
+    )
+    return any(glob.glob(pattern) for pattern in patterns)
+
+
+def user_account(user=None):
+    """Devuelve (uid, gid, home) del usuario que lanzó la aplicación."""
+    candidates = []
+    if user:
+        candidates.append(("name", user))
+    pkexec_uid = os.environ.get("PKEXEC_UID", "")
+    if pkexec_uid.isdigit():
+        candidates.append(("uid", int(pkexec_uid)))
+    candidates.append(("uid", os.getuid()))
+    for kind, value in candidates:
+        try:
+            entry = (pwd.getpwnam(value) if kind == "name"
+                     else pwd.getpwuid(value))
+            return entry.pw_uid, entry.pw_gid, entry.pw_dir
+        except KeyError:
+            continue
+    return os.getuid(), os.getgid(), os.path.expanduser("~")
+
+
+def safe_user_directories(home):
+    return [
+        os.path.join(home, ".local", "bin"),
+        os.path.join(home, ".local", "share", "applications"),
+        os.path.join(home, ".config", "autostart"),
+        os.path.join(home, ".config", "systemd", "user"),
+    ]
+
+
+def _safe_user_mode(mode, ensure_user_write=False):
+    if ensure_user_write:
+        mode |= 0o700
+    return mode & ~0o022
+
+
+def _is_inside_home(path, home):
+    try:
+        return os.path.commonpath([os.path.abspath(path), home]) == home
+    except ValueError:
+        return False
+
+
+def ensure_safe_user_directories(user=None):
+    """Crea y ajusta las carpetas de usuario a permisos seguros."""
+    uid, gid, home = user_account(user)
+    home = os.path.abspath(home)
+    directories = safe_user_directories(home)
+    for directory in directories:
+        missing = []
+        current = directory
+        while not os.path.exists(current) and current != home:
+            missing.append(current)
+            parent = os.path.dirname(current)
+            if parent == current or not _is_inside_home(parent, home):
+                break
+            current = parent
+        if DRY_RUN:
+            if missing:
+                say("[simulación] Crearía la carpeta %s" % directory)
+            try:
+                info = os.stat(directory)
+            except OSError:
+                continue
+            if info.st_uid != uid:
+                say("[simulación] Asignaría %s al usuario %s"
+                    % (directory, user or uid))
+            mode = _safe_user_mode(info.st_mode & 0o7777, True)
+            if (info.st_mode & 0o7777) != mode:
+                say("[simulación] Ajustaría los permisos de %s a %o"
+                    % (directory, mode))
+            continue
+        try:
+            os.makedirs(directory, exist_ok=True)
+            if os.geteuid() == 0:
+                for path in dict.fromkeys([*reversed(missing), directory]):
+                    os.chown(path, uid, gid)
+            current = directory
+            while current != home and _is_inside_home(current, home):
+                info = os.stat(current)
+                mode = _safe_user_mode(
+                    info.st_mode & 0o7777, current == directory)
+                if (info.st_mode & 0o7777) != mode:
+                    os.chmod(current, mode)
+                parent = os.path.dirname(current)
+                if parent == current:
+                    break
+                current = parent
+        except OSError as exc:
+            raise RuntimeError("No se pudo preparar la carpeta %s: %s"
+                               % (directory, exc))
+    say("Carpetas de usuario con permisos seguros (%s)." % home)
+    return directories
+
+
+def step_components(ctx):
+    packages = []
+    if not wl_copy_installed():
+        packages.append(WL_CLIPBOARD_PACKAGE)
+    if not pipewire_alsa_installed():
+        packages.append(PIPEWIRE_ALSA_PACKAGE)
+    if packages:
+        say("Instalando componentes que faltan: " + ", ".join(packages))
+        if FAMILY in ("debian", "ubuntu"):
+            apt_install(packages)
+        elif FAMILY == "fedora":
+            dnf_install(packages)
+        elif FAMILY == "arch":
+            pacman_install(packages)
+        elif FAMILY == "suse":
+            zypper_install(packages)
+        else:
+            raise RuntimeError("Distribución no soportada.")
+        if not DRY_RUN:
+            missing = []
+            if WL_CLIPBOARD_PACKAGE in packages and not wl_copy_installed():
+                missing.append(WL_CLIPBOARD_PACKAGE)
+            if (PIPEWIRE_ALSA_PACKAGE in packages
+                    and not pipewire_alsa_installed()):
+                missing.append(PIPEWIRE_ALSA_PACKAGE)
+            if missing:
+                raise RuntimeError("No se pudieron verificar estos componentes: "
+                                   + ", ".join(missing))
+            say("Componentes verificados correctamente.")
+    else:
+        say("wl-clipboard y pipewire-alsa ya están instalados.")
+    ensure_safe_user_directories(ctx.get("user"))
+
+
+# --------------------------------------------------------------------------
 #  Pasos de la aplicación
 # --------------------------------------------------------------------------
 DEBIAN_CODECS = [
@@ -1656,6 +1811,15 @@ STEPS = [
         "existe (openSUSE). En Arch solo comprueba [extra].",
         step_repos),
     Step(
+        "componentes", "Sistema",
+        "Componentes básicos y permisos de usuario", True, ALL_FAMILIES,
+        "Instala wl-clipboard (wl-copy) y pipewire-alsa si faltan, "
+        "necesarios para el portapapeles y el micrófono de aplicaciones de "
+        "transcripción; además crea y asegura ~/.local/bin, "
+        "~/.local/share/applications, ~/.config/autostart y "
+        "~/.config/systemd/user.",
+        step_components),
+    Step(
         "mirror", "Repositorios",
         "Comprobar mirrors (solo lectura)", False, ALL_FAMILIES,
         "Mide mirrors en Debian/Ubuntu sin reescribir fuentes ni "
@@ -1806,6 +1970,10 @@ def print_check():
         except ImportError:
             say("Qt: no instalado (la interfaz gráfica no arrancará)")
     say("Familia detectada: %s" % FAMILY_LABELS.get(FAMILY, FAMILY))
+    say("wl-copy: %s" % ("instalado" if wl_copy_installed()
+                         else "no instalado"))
+    say("pipewire-alsa: %s" % ("instalado" if pipewire_alsa_installed()
+                               else "no instalado"))
 
 
 def run_self_tests():
@@ -2405,6 +2573,12 @@ def run_gui():
                     "Se ha optimizado el gestor de paquetes (sin tocar "
                     "repositorios ni pacman.conf) para descargar varios "
                     "archivos a la vez y reintentar si una descarga falla."),
+                "componentes": (
+                    "Se han instalado los componentes que faltaban para el "
+                    "escritorio: wl-clipboard (wl-copy) para el portapapeles "
+                    "en Wayland y pipewire-alsa para que las aplicaciones "
+                    "detecten el micrófono y el audio de PipeWire. También se "
+                    "han dejado las carpetas de usuario con permisos seguros."),
                 "codecs": (
                     "Se han instalado los códecs de audio y vídeo: FFmpeg, "
                     "los complementos de GStreamer, MP3 y los formatos "
