@@ -11,26 +11,21 @@ y openSUSE.
 
 Qué hace
 --------
-  - Repositorios complementarios sin modificar los configurados:
-      * Debian/Ubuntu: si faltan componentes, añade un archivo APT aparte
-        con la suite y el mirror oficiales que ya uses (adaptado a tu versión:
-        Debian 11 no tiene non-free-firmware; Debian 12/13/Testing sí).
-      * Fedora: instala RPM Fusion Free y Nonfree para tu versión.
-      * Arch: comprueba [extra] (y opcionalmente [multilib]) sin tocar
-        /etc/pacman.conf.
-      * openSUSE: añade Packman para tu versión solo si no existe; no habilita,
-        deshabilita ni elimina repositorios existentes.
+  - Repositorios base y complementarios:
+      * Debian: activa contrib, non-free y non-free-firmware.
+      * Ubuntu: activa main, restricted, universe y multiverse.
+      * Fedora: instala RPM Fusion Free y Nonfree.
+      * Arch: activa [extra] (y opcionalmente [multilib]).
+      * openSUSE: activa los repositorios estándar y añade Packman.
+  - Actualización del sistema con el gestor de cada distribución.
   - Optimización del gestor de paquetes:
       * APT: descargas en paralelo, reintentos y caché.
       * DNF: descargas en paralelo y selección de mirror (DNF4).
-      * pacman: solo informa; no modifica /etc/pacman.conf ni mirrorlist.
+      * pacman: ParallelDownloads y reflector para elegir el mirror más rápido.
       * Zypper: conexiones concurrentes y reintentos.
-  - Los mirrors se miden en modo solo lectura: nunca se reescriben las fuentes
-    de APT ni /etc/pacman.d/mirrorlist.
   - Códecs de audio y vídeo (FFmpeg, GStreamer, MP3, VA-API/VDPAU).
-  - Componentes básicos del escritorio: instala wl-clipboard (wl-copy) y
-    pipewire-alsa si faltan, y deja las carpetas de usuario con permisos
-    seguros (sin escritura para grupo u otros).
+  - Audio y micrófono con PipeWire/ALSA (pipewire-alsa, WirePlumber, UCM,
+    topología y firmware SOF) en todas las distribuciones.
   - Copias de seguridad de todos los ficheros de configuración que se tocan en
     /var/backups/system-optimizer/<fecha>/...
 
@@ -58,9 +53,7 @@ Modos de línea de comandos
 import argparse
 import concurrent.futures
 import getpass
-import glob
 import os
-import pwd
 import re
 import shlex
 import shutil
@@ -89,9 +82,8 @@ FAMILY_LABELS = {
 
 DEBIAN_COMPONENTS = ("main", "contrib", "non-free", "non-free-firmware")
 UBUNTU_COMPONENTS = ("main", "restricted", "universe", "multiverse")
-COMPLEMENTARY_APT_FILE = (
-    "/etc/apt/sources.list.d/optimizador-complementarios.sources"
-)
+
+CDROM_MARK = "cdrom desactivado por el optimizador: el CD ya no es necesario"
 
 
 # --------------------------------------------------------------------------
@@ -480,181 +472,132 @@ def _fold_deb822(lines):
     return fields
 
 
-def _apt_entries_from_text(path, text):
-    """Entradas APT activas de tipo deb (solo lectura)."""
-    entries = []
-    if path.endswith(".sources"):
-        for fields in _iter_deb822_entries(text):
-            if not _deb822_enabled(fields.get("enabled", "yes")):
+def _enable_deb822(text, components, family):
+    chunks = re.split(r"(\n[ \t]*\n)", text)
+    changed = False
+    out = []
+    for chunk in chunks:
+        if not chunk:
+            out.append(chunk)
+            continue
+        if re.fullmatch(r"\n[ \t]*\n", chunk):
+            out.append(chunk)
+            continue
+        lines = chunk.splitlines()
+        fields = _fold_deb822(lines)
+        if not fields:
+            out.append(chunk)
+            continue
+        keys = {field[0]: field for field in fields}
+        uris = keys.get("uris", [None, "", 0, 0])[1]
+        uri_tokens = uris.split()
+        # Si la estrofa mezcla un host oficial con otro de terceros, no se toca.
+        if not uri_tokens or not all(_is_official_uri(token, family)
+                                     for token in uri_tokens):
+            out.append(chunk)
+            continue
+        if family == "debian":
+            suites = keys.get("suites", [None, "", 0, 0])[1].split()
+            if any(_is_debian_security_uri(token) for token in uri_tokens) \
+                    or any(_is_security_suite(suite) for suite in suites):
+                out.append(chunk)
                 continue
-            types = fields.get("types", "deb").lower().split()
-            if "deb" not in types:
-                continue
-            entries.append({
-                "uris": fields.get("uris", "").split(),
-                "suites": fields.get("suites", "").split(),
-                "components": fields.get("components", "").split(),
-            })
-        return entries
+        enabled = keys.get("enabled", [None, "yes", 0, 0])[1]
+        if not _deb822_enabled(enabled):
+            out.append(chunk)
+            continue
+        types = keys.get("types", [None, "deb", 0, 0])[1].lower().split()
+        if "deb" not in types:
+            out.append(chunk)
+            continue
+        comp_field = keys.get("components")
+        if comp_field:
+            parts = comp_field[1].split()
+            missing = [item for item in components if item not in parts]
+            if missing:
+                lines[comp_field[2]:comp_field[3]] = [
+                    "Components: " + " ".join(parts + missing)]
+                changed = True
+        else:
+            suites = keys.get("suites")
+            index = suites[3] if suites else len(lines)
+            lines.insert(index, "Components: " + " ".join(components))
+            changed = True
+        new_chunk = "\n".join(lines)
+        if chunk.endswith("\n"):
+            new_chunk += "\n"
+        out.append(new_chunk)
+    return "".join(out), changed
+
+
+def _enable_list(text, components, family):
+    out = []
+    changed = False
     for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#") \
+                or line.startswith((" ", "\t")):
+            out.append(line)
+            continue
+        tokens = stripped.split()
+        if len(tokens) > 1 and tokens[0] in ("deb", "deb-src") \
+                and tokens[1].startswith("cdrom:"):
+            out.append("# %s   # %s" % (line.strip(), CDROM_MARK))
+            changed = True
+            continue
         parsed = _parse_apt_list_line(line)
         if not parsed:
+            out.append(line)
             continue
         kind, uri_index, tokens = parsed
         if kind != "deb" or len(tokens) <= uri_index + 1:
+            out.append(line)
             continue
-        entries.append({
-            "uris": [tokens[uri_index]],
-            "suites": [tokens[uri_index + 1]],
-            "components": tokens[uri_index + 2:],
-        })
-    return entries
+        uri = tokens[uri_index]
+        if not _is_official_uri(uri, family):
+            out.append(line)
+            continue
+        if family == "debian" and (
+                _is_debian_security_uri(uri)
+                or _is_security_suite(tokens[uri_index + 1])):
+            out.append(line)
+            continue
+        current = tokens[uri_index + 2:]
+        missing = [item for item in components if item not in current]
+        if missing:
+            line = " ".join(tokens + missing)
+            changed = True
+        out.append(line)
+    return "\n".join(out).rstrip() + "\n", changed
 
 
-def debian_components_for_distro(suite=None, family=None):
+def debian_components_for_distro():
     info = os_release()
-    is_ubuntu = (family == "ubuntu" or distro_id() == "ubuntu"
+    is_ubuntu = (distro_id() == "ubuntu"
                  or "ubuntu" in (info.get("ID_LIKE") or "").lower().split())
-    if is_ubuntu:
-        return UBUNTU_COMPONENTS, True
-    token = (suite or "").lower().split("-")[0]
-    release = token or (info.get("VERSION_CODENAME") or "").lower()
-    version = "" if token else (info.get("VERSION_ID") or "")
-    old_release = release in ("stretch", "buster", "bullseye")
-    if not old_release and version:
-        match = re.match(r"(\d+)", version)
-        if match and int(match.group(1)) <= 11:
-            old_release = True
-    if old_release:
-        # «non-free-firmware» existe desde Debian 12 (bookworm); en
-        # versiones anteriores el firmware sigue dentro de non-free.
-        return tuple(item for item in DEBIAN_COMPONENTS
-                     if item != "non-free-firmware"), False
-    return DEBIAN_COMPONENTS, False
-
-
-def _default_apt_mirror(family):
-    if family == "debian":
-        return "http://deb.debian.org/debian"
-    return "http://archive.ubuntu.com/ubuntu"
-
-
-def _os_release_suite(family):
-    info = os_release()
-    if family == "ubuntu":
-        codename = (info.get("UBUNTU_CODENAME")
-                    or info.get("VERSION_CODENAME") or "").strip()
-    else:
-        codename = (info.get("VERSION_CODENAME")
-                    or info.get("UBUNTU_CODENAME") or "").strip()
-    if codename:
-        return codename
-    if family == "debian":
-        version = (info.get("VERSION_ID") or "").strip()
-        return {"11": "bullseye", "12": "bookworm", "13": "trixie"}.get(
-            version, "")
-    return ""
-
-
-def plan_debian_complementary(family, sources=None):
-    """Calcula (sin escribir nada) el archivo APT complementario necesario.
-
-    ``sources`` es una lista de ``(ruta, texto)``; por defecto se leen las
-    fuentes reales de APT en modo solo lectura. Devuelve None si los
-    repositorios configurados ya tienen todos los componentes, o un dict con
-    ``uri``, ``suite`` y ``components`` (solo los que faltan).
-    """
-    if sources is None:
-        sources = [(path, read_text(path)) for path in apt_source_files()]
-    entries = []
-    for path, text in sources:
-        entries.extend(_apt_entries_from_text(path, text))
-    official = []
-    for entry in entries:
-        if entry["uris"] and all(
-                _is_official_uri(uri, family) for uri in entry["uris"]):
-            official.append(entry)
-
-    mirror = None
-    suite = None
-    for entry in official:
-        uri = next((item for item in entry["uris"]
-                    if _is_official_uri(item, family)), None)
-        if not uri:
-            continue
-        if family == "debian" and _is_debian_security_uri(uri):
-            continue
-        for candidate in entry["suites"]:
-            if not candidate or _is_security_suite(candidate):
-                continue
-            if mirror is None:
-                mirror = uri.rstrip("/")
-            suite = candidate
-            break
-        if suite:
-            break
-
-    if not suite:
-        suite = _os_release_suite(family)
-        if not suite:
-            return None
-    if not mirror:
-        mirror = _default_apt_mirror(family)
-
-    wanted, is_ubuntu = debian_components_for_distro(suite, family)
-    if family == "ubuntu":
-        wanted = UBUNTU_COMPONENTS
-    present = set()
-    for entry in official:
-        if suite not in entry["suites"]:
-            continue
-        present.update(entry["components"])
-    missing = [item for item in wanted if item not in present]
-    if not missing:
-        return None
-    return {
-        "family": family,
-        "uri": mirror,
-        "suite": suite,
-        "components": tuple(missing),
-    }
-
-
-def build_debian_complementary_text(plan):
-    return (
-        "# Repositorios complementarios generados por Optimizador del sistema.\n"
-        "# No se modifica ningún archivo de repositorios existente.\n"
-        "Types: deb\n"
-        "URIs: %s\n"
-        "Suites: %s\n"
-        "Components: %s\n" % (
-            plan["uri"], plan["suite"], " ".join(plan["components"]))
-    )
+    return (UBUNTU_COMPONENTS if is_ubuntu else DEBIAN_COMPONENTS), is_ubuntu
 
 
 def enable_debian_components(stamp):
-    """Añade un archivo APT complementario sin tocar los existentes."""
-    family = "ubuntu" if debian_components_for_distro()[1] else "debian"
-    plan = plan_debian_complementary(family)
-    if not plan:
-        say("Los repositorios configurados ya tienen los componentes "
-            "necesarios; no se modifica nada.")
-        return []
-    content = build_debian_complementary_text(plan)
-    if read_text(COMPLEMENTARY_APT_FILE) == content:
-        say("El repositorio complementario ya está configurado: %s"
-            % COMPLEMENTARY_APT_FILE)
-        return []
-    if DRY_RUN:
-        say("[simulación] Crearía %s con los componentes %s (suite %s)"
-            % (COMPLEMENTARY_APT_FILE,
-               " ".join(plan["components"]), plan["suite"]))
-    else:
-        backup(COMPLEMENTARY_APT_FILE, stamp)
-        _write_file(COMPLEMENTARY_APT_FILE, content)
-        say("Repositorio complementario creado en %s (componentes: %s)."
-            % (COMPLEMENTARY_APT_FILE, " ".join(plan["components"])))
-    return [COMPLEMENTARY_APT_FILE]
+    components, is_ubuntu = debian_components_for_distro()
+    family = "ubuntu" if is_ubuntu else "debian"
+    changed = []
+    for path in apt_source_files():
+        text = read_text(path)
+        if path.endswith(".sources"):
+            new_text, modified = _enable_deb822(text, components, family)
+        else:
+            new_text, modified = _enable_list(text, components, family)
+        if not modified:
+            continue
+        if DRY_RUN:
+            say("[simulación] Activaría componentes en %s" % path)
+        else:
+            backup(path, stamp)
+            _write_file(path, new_text)
+            say("Componentes activados en %s" % path)
+        changed.append(path)
+    return changed
 
 
 def _apt_error_urls(output):
@@ -702,6 +645,36 @@ def _iter_deb822_entries(text):
                   for field in _fold_deb822(chunk.splitlines())}
         if fields:
             yield fields
+
+
+def _apt_text_has_rewritable(text, family, kind):
+    if kind == "sources":
+        for fields in _iter_deb822_entries(text):
+            if not _deb822_enabled(fields.get("enabled", "yes")):
+                continue
+            types = fields.get("types", "deb").lower().split()
+            if "deb" not in types and "deb-src" not in types:
+                continue
+            if any(_is_rewritable_apt_uri(token, family)
+                   for token in fields.get("uris", "").split()):
+                return True
+        return False
+    for line in text.splitlines():
+        parsed = _parse_apt_list_line(line)
+        if not parsed:
+            continue
+        _, uri_index, tokens = parsed
+        if _is_rewritable_apt_uri(tokens[uri_index], family):
+            return True
+    return False
+
+
+def apt_has_rewritable(family):
+    for path in apt_source_files():
+        kind = "sources" if path.endswith(".sources") else "list"
+        if _apt_text_has_rewritable(read_text(path), family, kind):
+            return True
+    return False
 
 
 def apt_main_suite(family):
@@ -754,17 +727,60 @@ def _rewrite_apt_uri(token, family, new_base):
     return rewritten
 
 
-def apt_fastest_mirror_readonly(family, suite):
-    """Mide mirrors oficiales y devuelve el más rápido sin escribir nada."""
-    best = apt_fastest_mirror(family, suite)
-    if best:
-        say("El mirror más rápido medido es %s." % best)
-        say("No se modifica la configuración de APT: se mantienen los "
-            "repositorios que ya tienes configurados.")
-    else:
-        warn("No se pudo medir ningún mirror; se mantiene la configuración "
-             "actual.")
-    return best
+def _rewrite_apt_text(text, family, new_base, kind="list"):
+    """Reescribe solo URIs activos y oficiales; no toca comentarios ni terceros."""
+    new_base = new_base.rstrip("/")
+    if kind == "sources":
+        chunks = re.split(r"(\n[ \t]*\n)", text)
+        out = []
+        for chunk in chunks:
+            if not chunk or re.fullmatch(r"\n[ \t]*\n", chunk):
+                out.append(chunk)
+                continue
+            lines = chunk.splitlines()
+            fields = _fold_deb822(lines)
+            keys = {field[0]: field for field in fields}
+            enabled = keys.get("enabled")
+            if enabled and not _deb822_enabled(enabled[1]):
+                out.append(chunk)
+                continue
+            types = keys.get("types", [None, "deb", 0, 0])[1].lower().split()
+            if "deb" not in types and "deb-src" not in types:
+                out.append(chunk)
+                continue
+            uris_field = keys.get("uris")
+            if not uris_field:
+                out.append(chunk)
+                continue
+            tokens = uris_field[1].split()
+            new_tokens = [_rewrite_apt_uri(token, family, new_base)
+                          for token in tokens]
+            if new_tokens == tokens:
+                out.append(chunk)
+                continue
+            lines[uris_field[2]:uris_field[3]] = [
+                "URIs: " + " ".join(new_tokens)]
+            new_chunk = "\n".join(lines)
+            if chunk.endswith("\n"):
+                new_chunk += "\n"
+            out.append(new_chunk)
+        return "".join(out)
+
+    out = []
+    for line in text.splitlines():
+        parsed = _parse_apt_list_line(line)
+        if parsed:
+            _, uri_index, tokens = parsed
+            new_uri = _rewrite_apt_uri(tokens[uri_index], family, new_base)
+            if new_uri != tokens[uri_index]:
+                tokens = list(tokens)
+                tokens[uri_index] = new_uri
+                line = " ".join(tokens)
+        out.append(line)
+    result = "\n".join(out)
+    if text.endswith("\n"):
+        result += "\n"
+    return result
 
 
 def _locale_country():
@@ -864,6 +880,37 @@ def apt_fastest_mirror(family, suite):
     return results[0][1]
 
 
+def apt_apply_mirror(family, best, stamp):
+    changed = []
+    for path in apt_source_files():
+        text = read_text(path)
+        kind = "sources" if path.endswith(".sources") else "list"
+        new_text = _rewrite_apt_text(text, family, best, kind)
+        if new_text == text:
+            continue
+        say("%s -> %s" % (path, best))
+        if DRY_RUN:
+            say("[simulación] Reescribiría %s" % path)
+            changed.append((path, None))
+            continue
+        saved = backup(path, stamp)
+        _write_file(path, new_text)
+        changed.append((path, saved))
+    if not changed:
+        say("Los archivos de APT ya usan ese mirror.")
+        return
+    if DRY_RUN:
+        return
+    code = apt_update_report()
+    if code == 0:
+        return
+    warn("El mirror elegido no funciona; se restaura la configuración anterior.")
+    for path, saved in changed:
+        restore_backup(path, saved)
+    apt_update_report()
+    raise RuntimeError("No se pudo usar el mirror %s." % best)
+
+
 # --------------------------------------------------------------------------
 #  Configuración de gestores de paquetes
 # --------------------------------------------------------------------------
@@ -955,14 +1002,14 @@ def _pkgopt_dnf(stamp):
 def _pkgopt_pacman(stamp):
     path = "/etc/pacman.conf"
     text = read_text(path)
-    match = re.search(r"^\s*#?\s*ParallelDownloads\s*=\s*(\d+)",
-                      text, re.M)
-    if match:
-        say("pacman.conf ya define ParallelDownloads = %s; no se modifica."
-            % match.group(1))
+    new_text, changed = _set_ini_value(
+        text, "options", "ParallelDownloads", "10",
+        sep=" = ", uncomment=True)
+    if changed:
+        write_conf(path, new_text, stamp)
+        say("pacman.conf configurado con ParallelDownloads = 10.")
     else:
-        say("No se modifica /etc/pacman.conf. Si quieres descargas en "
-            "paralelo, añade «ParallelDownloads = 10» en [options].")
+        say("pacman.conf ya estaba optimizado.")
 
 
 ZYPP_OPT_FILE = "/etc/zypp/zypp.conf.d/99-optimizacion.conf"
@@ -984,17 +1031,18 @@ def _pkgopt_zypper(stamp):
 def ensure_debian_repos(stamp):
     changed = enable_debian_components(stamp)
     if changed:
-        say("Repositorio complementario preparado: " + ", ".join(changed))
-    if not changed:
-        return
+        say("Componentes activados en: " + ", ".join(changed))
+    else:
+        say("Los repositorios ya tenían los componentes necesarios "
+            "(o el mirror no es oficial).")
     code = apt_update_report()
     if code != 0:
         warn("Los índices de APT no se actualizaron correctamente.")
         return
     check_code, _ = run(["apt-cache", "show", "ffmpeg"])
     if check_code != 0:
-        warn("«ffmpeg» no aparece en los índices. Revisa que tus "
-             "repositorios configurados tengan los componentes necesarios.")
+        warn("«ffmpeg» no aparece en los índices. Revisa que el mirror "
+             "tenga los componentes non-free/multiverse.")
 
 
 def fedora_version():
@@ -1006,88 +1054,203 @@ def fedora_version():
     return value if re.fullmatch(r"\d+", value) else None
 
 
+def _enable_repo_sections(text, sections):
+    """Activa enabled=1 en las secciones indicadas de un archivo .repo."""
+    wanted = set(sections)
+    lines = text.splitlines()
+    out = []
+    found = set()
+    in_section = None
+    has_enabled = False
+    changed = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("[") and stripped.endswith("]"):
+            if in_section and not has_enabled:
+                out.append("enabled=1")
+                changed = True
+            name = stripped[1:-1].strip()
+            in_section = name if name in wanted else None
+            if in_section:
+                found.add(in_section)
+                has_enabled = False
+            out.append(line)
+            continue
+        if in_section and stripped and not stripped.startswith(("#", ";")):
+            if "=" in stripped:
+                key, value = stripped.split("=", 1)
+                if key.strip().lower() == "enabled":
+                    has_enabled = True
+                    if value.strip() != "1":
+                        indent = line[:len(line) - len(line.lstrip())]
+                        out.append(indent + "enabled=1")
+                        changed = True
+                        continue
+        out.append(line)
+    if in_section and not has_enabled:
+        out.append("enabled=1")
+        changed = True
+    new_text = "\n".join(out)
+    if text.endswith("\n") and new_text:
+        new_text += "\n"
+    return new_text, changed, found
+
+
+FEDORA_REPO_OVERRIDE_FILE = "/etc/dnf/repos.override.d/99-optimizador.repo"
+
+
+def fedora_repo_override_text(repo_ids):
+    parts = ["# Generado por Optimizador del sistema"]
+    for repo_id in repo_ids:
+        parts += ["", "[%s]" % repo_id, "enabled=1"]
+    return "\n".join(parts).rstrip() + "\n"
+
+
+def _fedora_enable_repo_files(repo_ids, stamp, verbose=True):
+    """Activa repositorios editando los .repo de /etc (DNF4 y DNF5)."""
+    pending = set(repo_ids)
+    found = set()
+    for folder in ("/etc/yum.repos.d", "/etc/distro.repos.d"):
+        if not os.path.isdir(folder) or not pending:
+            continue
+        for name in sorted(os.listdir(folder)):
+            if not name.endswith(".repo") or not pending:
+                continue
+            path = os.path.join(folder, name)
+            text = read_text(path)
+            if not text:
+                continue
+            new_text, changed, found_here = _enable_repo_sections(
+                text, pending)
+            if not found_here:
+                continue
+            found |= found_here
+            pending -= found_here
+            if changed:
+                write_conf(path, new_text, stamp)
+                if verbose:
+                    say("Repositorios habilitados en %s: %s"
+                        % (path, ", ".join(sorted(found_here))))
+            elif verbose:
+                say("Repositorios ya habilitados: %s"
+                    % ", ".join(sorted(found_here)))
+    if pending and verbose:
+        warn("No se encontraron definiciones de estos repositorios: "
+             + ", ".join(sorted(pending)))
+    return found
+
+
+def _fedora_release_rpm_url(repo, version):
+    return ("https://mirrors.rpmfusion.org/%s/fedora/"
+            "rpmfusion-%s-release-%s.noarch.rpm"
+            % (repo, repo, version))
+
+
 def ensure_fedora_repos(stamp):
     version = fedora_version()
     if not version:
         raise RuntimeError("No se pudo determinar la versión de Fedora.")
     needed = []
-    if run(["rpm", "-q", "rpmfusion-free-release"])[0] != 0:
-        needed.append(
-            "https://mirrors.rpmfusion.org/free/fedora/"
-            "rpmfusion-free-release-%s.noarch.rpm" % version)
-    if run(["rpm", "-q", "rpmfusion-nonfree-release"])[0] != 0:
-        needed.append(
-            "https://mirrors.rpmfusion.org/nonfree/fedora/"
-            "rpmfusion-nonfree-release-%s.noarch.rpm" % version)
+    for repo in ("free", "nonfree"):
+        package = "rpmfusion-%s-release" % repo
+        code, out = run(["rpm", "-q", "--qf", "%{VERSION}", package])
+        installed = out.strip() if code == 0 else ""
+        if installed.split(".")[0] != version:
+            needed.append(_fedora_release_rpm_url(repo, version))
     if needed:
-        say("Añadiendo repositorios complementarios RPM Fusion "
-            "(Fedora %s)…" % version)
+        say("Instalando o actualizando RPM Fusion…")
         stream(["dnf", "install", "-y"] + needed)
     else:
-        say("RPM Fusion ya está instalado; no se modifica.")
-    # No se usa config-manager para habilitar/deshabilitar repositorios
-    # configurados: RPM Fusion queda como lo haya dejado la distro.
-    say("No se modifica ningún repositorio configurado. Si algún paquete "
-        "necesita fedora-cisco-openh264 y está deshabilitado, actívalo "
-        "manualmente.")
-    if needed:
-        stream(["dnf", "makecache", "--refresh"])
+        say("RPM Fusion ya está instalado y actualizado.")
+
+    repo_ids = [
+        "rpmfusion-free",
+        "rpmfusion-free-updates",
+        "rpmfusion-nonfree",
+        "rpmfusion-nonfree-updates",
+        "fedora-cisco-openh264",
+    ]
+    # DNF5 lee los overrides de /etc/dnf/repos.override.d sin depender de
+    # dnf5-plugins y también cubre repos en /usr/share/dnf5/repos.d.
+    if dnf_major() >= 5:
+        write_conf(FEDORA_REPO_OVERRIDE_FILE,
+                   fedora_repo_override_text(repo_ids), stamp)
+    # DNF4 no lee repos.override.d; además sirve de respaldo en /etc.
+    _fedora_enable_repo_files(repo_ids, stamp, verbose=dnf_major() < 5)
+
+    stream(["dnf", "makecache", "--refresh"])
 
 
-def _pacman_repo_status(text, repo):
-    """Devuelve «enabled», «disabled» o «missing» sin modificar el texto."""
+def _enable_pacman_repo(text, repo):
     lines = text.splitlines()
-    pattern = re.compile(r"^\s*\[%s\]\s*$" % re.escape(repo))
+    changed = False
     start = None
-    disabled = False
+    pattern = re.compile(r"^\s*#?\s*\[%s\]\s*$" % re.escape(repo))
     for index, line in enumerate(lines):
-        if pattern.match(line.strip()):
+        if pattern.match(line):
+            if line.lstrip().startswith("#"):
+                lines[index] = "[%s]" % repo
+                changed = True
             start = index
             break
-        if re.match(r"^\s*#\s*\[%s\]\s*$" % re.escape(repo), line):
-            disabled = True
     if start is None:
-        return "disabled" if disabled else "missing"
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines += ["[%s]" % repo, "Include = /etc/pacman.d/mirrorlist"]
+        start = len(lines) - 2
+        changed = True
+
     end = len(lines)
     for index in range(start + 1, len(lines)):
-        if re.match(r"^\s*#?\s*\[.+\]\s*$", lines[index]):
+        if re.match(r"^\s*\[.+\]\s*$", lines[index]):
             end = index
             break
-    for line in lines[start + 1:end]:
-        stripped = line.strip()
-        if stripped.startswith("#"):
-            continue
-        if stripped.startswith(("Server", "Include")):
-            return "enabled"
-    return "disabled"
+
+    include_index = None
+    active_source = False
+    for index in range(start + 1, end):
+        active = lines[index].lstrip()
+        if active.startswith(("Server", "Include")):
+            active_source = True
+        if re.match(r"^\s*#?\s*Include\s*=\s*/etc/pacman\.d/mirrorlist",
+                    lines[index]):
+            include_index = index
+    if active_source:
+        # La sección ya tiene su propia fuente (posible mirror personalizado):
+        # no se añade ni se descomenta nada más.
+        pass
+    elif include_index is not None:
+        if lines[include_index].lstrip().startswith("#"):
+            lines[include_index] = "Include = /etc/pacman.d/mirrorlist"
+            changed = True
+    else:
+        lines.insert(end, "Include = /etc/pacman.d/mirrorlist")
+        changed = True
+    return "\n".join(lines).rstrip() + "\n", changed
 
 
 def ensure_arch_repos(stamp):
     path = "/etc/pacman.conf"
     text = read_text(path)
-    status = _pacman_repo_status(text, "extra")
-    if status == "enabled":
-        say("El repositorio [extra] ya está activo; no se modifica "
-            "pacman.conf.")
+    new_text, changed = _enable_pacman_repo(text, "extra")
+    if changed:
+        write_conf(path, new_text, stamp)
+        say("Repositorio [extra] activado.")
     else:
-        warn("El repositorio [extra] no está activo en /etc/pacman.conf. "
-             "No se modifica automáticamente; actívalo a mano si lo "
-             "necesitas.")
-    if not DRY_RUN:
-        stream(["pacman", "-Sy", "--noconfirm"])
+        say("El repositorio [extra] ya estaba activo.")
+    stream(["pacman", "-Sy", "--noconfirm"])
 
 
 def _enable_arch_multilib(stamp):
     path = "/etc/pacman.conf"
     text = read_text(path)
-    status = _pacman_repo_status(text, "multilib")
-    if status == "enabled":
-        say("El repositorio [multilib] ya está activo; no se modifica "
-            "pacman.conf.")
+    new_text, changed = _enable_pacman_repo(text, "multilib")
+    if changed:
+        write_conf(path, new_text, stamp)
+        say("Repositorio [multilib] activado.")
     else:
-        warn("El repositorio [multilib] no está activo en /etc/pacman.conf. "
-             "No se modifica automáticamente; descoméntalo a mano si "
-             "necesitas paquetes de 32 bits.")
+        say("El repositorio [multilib] ya estaba activo.")
+    stream(["pacman", "-Sy", "--noconfirm"])
 
 
 def suse_repos():
@@ -1155,6 +1318,14 @@ def _suse_repo_add(url, alias, name):
             "-n", name, url, alias])
 
 
+def _suse_repo_enable(alias):
+    stream(["zypper", "--non-interactive", "mr", "-e", alias])
+
+
+def _suse_repo_remove(alias):
+    stream(["zypper", "--non-interactive", "removerepo", alias])
+
+
 def _suse_refresh(alias=None):
     cmd = ["zypper", "--non-interactive", "--gpg-auto-import-keys",
            "refresh"]
@@ -1175,29 +1346,40 @@ def ensure_suse_repos(stamp):
         if info["enabled"]:
             say("Repositorio ya habilitado: %s" % alias)
         else:
-            warn("El repositorio %s está deshabilitado; no se modifica."
-                 % alias)
+            _suse_repo_enable(alias)
+            say("Repositorio habilitado: %s" % alias)
 
     legacy = suse_repo_alias(repos, "videolan")
     if legacy:
-        say("Repositorio VideoLAN existente: %s (no se modifica)." % legacy)
+        legacy_url = repos[legacy]["url"].rstrip("/") + "/"
+        if legacy_url.startswith(
+                "https://download.videolan.org/pub/videolan/vlc/SuSE/") \
+                or legacy_url.startswith(
+                    "http://download.videolan.org/pub/videolan/vlc/SuSE/"):
+            try:
+                _suse_repo_remove(legacy)
+                say("Repositorio VideoLAN retirado: ya no es necesario "
+                    "para los códecs ni para los juegos.")
+                repos.pop(legacy, None)
+            except RuntimeError as exc:
+                warn("No se pudo retirar el repositorio VideoLAN: %s" % exc)
 
     alias = suse_repo_alias(repos, "packman")
     url = packman_url()
     if alias:
         info = repos[alias]
+        if not info["enabled"]:
+            _suse_repo_enable(alias)
         if info["url"].rstrip("/") != url.rstrip("/"):
             warn("El repositorio Packman existente usa otra URL (%s). "
                  "No se modifica." % info["url"])
-        elif not info["enabled"]:
-            warn("El repositorio Packman existente está deshabilitado; "
-                 "no se modifica.")
         else:
             say("Packman ya está configurado.")
     else:
         _suse_repo_add(url, "packman", "Packman")
-        say("Repositorio complementario Packman añadido: %s" % url)
-        _suse_refresh("packman")
+        say("Repositorio Packman añadido: %s" % url)
+
+    _suse_refresh()
 
 
 # --------------------------------------------------------------------------
@@ -1385,156 +1567,6 @@ def suse_ffmpeg_package():
 
 
 # --------------------------------------------------------------------------
-#  Componentes de escritorio y permisos de usuario
-# --------------------------------------------------------------------------
-WL_CLIPBOARD_PACKAGE = "wl-clipboard"
-PIPEWIRE_ALSA_PACKAGE = "pipewire-alsa"
-
-
-def wl_copy_installed():
-    return bool(shutil.which("wl-copy"))
-
-
-def pipewire_alsa_installed():
-    if os.path.exists("/usr/share/alsa/alsa.conf.d/99-pipewire-default.conf"):
-        return True
-    patterns = (
-        "/usr/lib/*/alsa-lib/libasound_module_pcm_pipewire.so",
-        "/usr/lib/alsa-lib/libasound_module_pcm_pipewire.so",
-        "/usr/lib64/*/alsa-lib/libasound_module_pcm_pipewire.so",
-        "/usr/lib64/alsa-lib/libasound_module_pcm_pipewire.so",
-    )
-    return any(glob.glob(pattern) for pattern in patterns)
-
-
-def user_account(user=None):
-    """Devuelve (uid, gid, home) del usuario que lanzó la aplicación."""
-    candidates = []
-    if user:
-        candidates.append(("name", user))
-    pkexec_uid = os.environ.get("PKEXEC_UID", "")
-    if pkexec_uid.isdigit():
-        candidates.append(("uid", int(pkexec_uid)))
-    candidates.append(("uid", os.getuid()))
-    for kind, value in candidates:
-        try:
-            entry = (pwd.getpwnam(value) if kind == "name"
-                     else pwd.getpwuid(value))
-            return entry.pw_uid, entry.pw_gid, entry.pw_dir
-        except KeyError:
-            continue
-    return os.getuid(), os.getgid(), os.path.expanduser("~")
-
-
-def safe_user_directories(home):
-    return [
-        os.path.join(home, ".local", "bin"),
-        os.path.join(home, ".local", "share", "applications"),
-        os.path.join(home, ".config", "autostart"),
-        os.path.join(home, ".config", "systemd", "user"),
-    ]
-
-
-def _safe_user_mode(mode, ensure_user_write=False):
-    if ensure_user_write:
-        mode |= 0o700
-    return mode & ~0o022
-
-
-def _is_inside_home(path, home):
-    try:
-        return os.path.commonpath([os.path.abspath(path), home]) == home
-    except ValueError:
-        return False
-
-
-def ensure_safe_user_directories(user=None):
-    """Crea y ajusta las carpetas de usuario a permisos seguros."""
-    uid, gid, home = user_account(user)
-    home = os.path.abspath(home)
-    directories = safe_user_directories(home)
-    for directory in directories:
-        missing = []
-        current = directory
-        while not os.path.exists(current) and current != home:
-            missing.append(current)
-            parent = os.path.dirname(current)
-            if parent == current or not _is_inside_home(parent, home):
-                break
-            current = parent
-        if DRY_RUN:
-            if missing:
-                say("[simulación] Crearía la carpeta %s" % directory)
-            try:
-                info = os.stat(directory)
-            except OSError:
-                continue
-            if info.st_uid != uid:
-                say("[simulación] Asignaría %s al usuario %s"
-                    % (directory, user or uid))
-            mode = _safe_user_mode(info.st_mode & 0o7777, True)
-            if (info.st_mode & 0o7777) != mode:
-                say("[simulación] Ajustaría los permisos de %s a %o"
-                    % (directory, mode))
-            continue
-        try:
-            os.makedirs(directory, exist_ok=True)
-            if os.geteuid() == 0:
-                for path in dict.fromkeys([*reversed(missing), directory]):
-                    os.chown(path, uid, gid)
-            current = directory
-            while current != home and _is_inside_home(current, home):
-                info = os.stat(current)
-                mode = _safe_user_mode(
-                    info.st_mode & 0o7777, current == directory)
-                if (info.st_mode & 0o7777) != mode:
-                    os.chmod(current, mode)
-                parent = os.path.dirname(current)
-                if parent == current:
-                    break
-                current = parent
-        except OSError as exc:
-            raise RuntimeError("No se pudo preparar la carpeta %s: %s"
-                               % (directory, exc))
-    say("Carpetas de usuario con permisos seguros (%s)." % home)
-    return directories
-
-
-def step_components(ctx):
-    packages = []
-    if not wl_copy_installed():
-        packages.append(WL_CLIPBOARD_PACKAGE)
-    if not pipewire_alsa_installed():
-        packages.append(PIPEWIRE_ALSA_PACKAGE)
-    if packages:
-        say("Instalando componentes que faltan: " + ", ".join(packages))
-        if FAMILY in ("debian", "ubuntu"):
-            apt_install(packages)
-        elif FAMILY == "fedora":
-            dnf_install(packages)
-        elif FAMILY == "arch":
-            pacman_install(packages)
-        elif FAMILY == "suse":
-            zypper_install(packages)
-        else:
-            raise RuntimeError("Distribución no soportada.")
-        if not DRY_RUN:
-            missing = []
-            if WL_CLIPBOARD_PACKAGE in packages and not wl_copy_installed():
-                missing.append(WL_CLIPBOARD_PACKAGE)
-            if (PIPEWIRE_ALSA_PACKAGE in packages
-                    and not pipewire_alsa_installed()):
-                missing.append(PIPEWIRE_ALSA_PACKAGE)
-            if missing:
-                raise RuntimeError("No se pudieron verificar estos componentes: "
-                                   + ", ".join(missing))
-            say("Componentes verificados correctamente.")
-    else:
-        say("wl-clipboard y pipewire-alsa ya están instalados.")
-    ensure_safe_user_directories(ctx.get("user"))
-
-
-# --------------------------------------------------------------------------
 #  Pasos de la aplicación
 # --------------------------------------------------------------------------
 DEBIAN_CODECS = [
@@ -1544,7 +1576,6 @@ DEBIAN_CODECS = [
     "gstreamer1.0-plugins-bad",
     "gstreamer1.0-plugins-ugly",
     "gstreamer1.0-libav",
-    "gstreamer1.0-vaapi",
     "libavcodec-extra",
     "lame",
 ]
@@ -1556,31 +1587,93 @@ DEBIAN_VAAPI = [
     "libvdpau-va-gl1",
     "vdpauinfo",
     "libva2",
+    "gstreamer1.0-vaapi",
 ]
 
-FEDORA_CODECS = [
-    "gstreamer1-plugins-base",
-    "gstreamer1-plugins-good",
-    "gstreamer1-plugins-bad-free",
-    "gstreamer1-plugins-bad-freeworld",
-    "gstreamer1-plugins-ugly",
-    "gstreamer1-libav",
-    "gstreamer1-plugin-openh264",
-    "lame",
-    "lame-libs",
-    "libheif-freeworld",
-    "pipewire-codec-aptx",
-    "ffmpeg",
+DEBIAN_AUDIO = [
+    "pipewire",
+    "pipewire-alsa",
+    "pipewire-pulse",
+    "wireplumber",
+    "pipewire-audio",
+    "gstreamer1.0-pipewire",
+    "alsa-utils",
+    "alsa-ucm-conf",
+    "alsa-topology-conf",
+    "libasound2-plugins",
+    "firmware-sof-signed",
+    "libspa-0.2-bluetooth",
+    "pavucontrol",
 ]
 
-FEDORA_VAAPI = [
-    "intel-media-driver",
-    "libva-utils",
-    "mesa-va-drivers-freeworld",
-    "mesa-vdpau-drivers-freeworld",
-    "libvdpau-va-gl",
-    "vdpauinfo",
+
+def fedora_major_version(version=None):
+    value = fedora_version() if version is None else version
+    major = str(value or "").split(".")[0]
+    return int(major) if major.isdigit() else None
+
+
+def fedora_libav_package(version=None):
+    major = fedora_major_version(version)
+    if major is not None and major < 43:
+        return "gstreamer1-libav"
+    return "gstreamer1-plugin-libav"
+
+
+def fedora_codecs_packages(version=None):
+    packages = [
+        "gstreamer1-plugins-base",
+        "gstreamer1-plugins-good",
+        "gstreamer1-plugins-good-extras",
+        "gstreamer1-plugins-bad-free",
+        "gstreamer1-plugins-bad-free-extras",
+        "gstreamer1-plugins-bad-freeworld",
+        "gstreamer1-plugins-ugly-free",
+        "gstreamer1-plugins-ugly",
+        fedora_libav_package(version),
+        "gstreamer1-plugin-openh264",
+        "lame",
+        "lame-libs",
+        "libheif-freeworld",
+        "pipewire-codec-aptx",
+        "ffmpeg",
+    ]
+    return packages
+
+
+FEDORA_AUDIO = [
+    "pipewire",
+    "pipewire-alsa",
+    "pipewire-pulseaudio",
+    "wireplumber",
+    "pipewire-utils",
+    "pipewire-gstreamer",
+    "pipewire-jack-audio-connection-kit",
+    "alsa-utils",
+    "alsa-ucm",
+    "alsa-topology",
+    # En Fedora «alsa-sof-firmware» y «alsa-firmware» son excluyentes:
+    # se instala el firmware SOF, habitual en portátiles modernos.
+    "alsa-sof-firmware",
+    "alsa-plugins-pulseaudio",
+    "pavucontrol",
 ]
+
+
+def fedora_vaapi_packages(version=None):
+    major = fedora_major_version(version)
+    packages = [
+        "intel-media-driver",
+        "libva-intel-driver",
+        "libva-utils",
+        "mesa-va-drivers-freeworld",
+        "vdpauinfo",
+        "gstreamer1-vaapi",
+    ]
+    if major is None or major <= 43:
+        packages += ["mesa-vdpau-drivers-freeworld", "libvdpau-va-gl"]
+    return packages
+
 
 ARCH_CODECS = [
     "ffmpeg",
@@ -1611,6 +1704,22 @@ ARCH_VAAPI = [
     "vdpauinfo",
 ]
 
+ARCH_AUDIO = [
+    "pipewire",
+    "pipewire-audio",
+    "pipewire-alsa",
+    "pipewire-pulse",
+    "wireplumber",
+    "gst-plugin-pipewire",
+    "alsa-utils",
+    "alsa-ucm-conf",
+    "alsa-topology-conf",
+    "alsa-plugins",
+    "alsa-firmware",
+    "sof-firmware",
+    "pavucontrol",
+]
+
 SUSE_CODECS_OSS = [
     "gstreamer-plugins-base",
     "gstreamer-plugins-good",
@@ -1627,6 +1736,44 @@ SUSE_VAAPI = [
     "libvdpau1",
     "libvdpau_va_gl1",
 ]
+
+
+def suse_packman_gstreamer_codecs(info=None):
+    info = os_release() if info is None else info
+    distro = (info.get("ID") or "").lower()
+    version = info.get("VERSION_ID") or ""
+    if distro == "opensuse-leap":
+        major = version.split(".")[0]
+        if major.isdigit() and int(major) < 16:
+            # Packman no publica gstreamer-plugins-*-codecs para Leap 15.x.
+            return False
+    return True
+
+
+def suse_audio_packages(info=None):
+    info = os_release() if info is None else info
+    distro = (info.get("ID") or "").lower()
+    version = info.get("VERSION_ID") or ""
+    packages = [
+        "pipewire",
+        "pipewire-alsa",
+        "pipewire-pulseaudio",
+        "wireplumber",
+        "pipewire-tools",
+        "pipewire-spa-plugins-0_2",
+        "gstreamer-plugin-pipewire",
+        "alsa-utils",
+        "alsa-ucm-conf",
+        "alsa-firmware",
+        "sof-firmware",
+        "pavucontrol",
+    ]
+    major = version.split(".")[0]
+    # Leap 16 no publica alsa-topology-conf (Tumbleweed y Leap 15 sí).
+    if not (distro == "opensuse-leap" and major.isdigit()
+            and int(major) >= 16):
+        packages.append("alsa-topology-conf")
+    return packages
 
 
 def step_repos(ctx):
@@ -1648,21 +1795,47 @@ def step_arch_multilib(ctx):
 
 
 def step_mirror(ctx):
+    stamp = ctx["stamp"]
     if FAMILY in ("debian", "ubuntu"):
+        if not apt_has_rewritable(FAMILY):
+            warn("Las fuentes de APT no usan un mirror oficial reescribible; "
+                 "no se modifica la configuración.")
+            return
         suite = apt_main_suite(FAMILY)
         if not suite:
             warn("No se pudo determinar la suite de Debian/Ubuntu.")
             return
-        apt_fastest_mirror_readonly(FAMILY, suite)
+        best = apt_fastest_mirror(FAMILY, suite)
+        if not best:
+            warn("No se pudo medir ningún mirror; se mantiene la "
+                 "configuración actual.")
+            return
+        say("Mirror más rápido: %s" % best)
+        apt_apply_mirror(FAMILY, best, stamp)
     elif FAMILY == "fedora":
-        say("Fedora usa metalink y el mirror más cercano automáticamente; "
-            "no se modifica su configuración.")
+        say("Fedora usa metalink y el mirror más cercano automáticamente.")
+        stream(["dnf", "makecache", "--refresh"])
     elif FAMILY == "arch":
-        say("Arch usa el archivo /etc/pacman.d/mirrorlist que ya tengas "
-            "configurado; no se modifica (puedes usar «reflector» a mano).")
+        if not shutil.which("reflector"):
+            pacman_install(["reflector"])
+        mirrorlist = "/etc/pacman.d/mirrorlist"
+        saved = backup(mirrorlist, stamp)
+        try:
+            stream(["reflector", "--latest", "20", "--protocol", "https",
+                    "--sort", "rate", "--save", mirrorlist])
+        except RuntimeError:
+            warn("No se pudo ordenar por velocidad con HTTPS; se prueba "
+                 "sin restringir el protocolo.")
+            try:
+                stream(["reflector", "--latest", "20", "--sort", "rate",
+                        "--save", mirrorlist])
+            except RuntimeError:
+                restore_backup(mirrorlist, saved)
+                raise
+        stream(["pacman", "-Sy", "--noconfirm"])
     elif FAMILY == "suse":
         say("openSUSE usa el redirector de download.opensuse.org, que "
-            "selecciona un mirror cercano; no se modifica su configuración.")
+            "selecciona un mirror cercano.")
         _suse_refresh()
     else:
         raise RuntimeError("Distribución no soportada.")
@@ -1678,6 +1851,28 @@ def step_pkgopt(ctx):
         _pkgopt_pacman(stamp)
     elif FAMILY == "suse":
         _pkgopt_zypper(stamp)
+    else:
+        raise RuntimeError("Distribución no soportada.")
+
+
+def step_upgrade(ctx):
+    if FAMILY in ("debian", "ubuntu"):
+        code = apt_update_report()
+        if code != 0:
+            raise RuntimeError("No se pudieron actualizar los índices de APT.")
+        stream(["apt-get", "upgrade", "-y"], env=apt_env())
+    elif FAMILY == "fedora":
+        stream(["dnf", "upgrade", "--refresh", "-y"])
+    elif FAMILY == "arch":
+        stream(["pacman", "-Syu", "--noconfirm"])
+    elif FAMILY == "suse":
+        info = os_release()
+        command = "dup" if (info.get("ID") or "").lower() in (
+            "opensuse-tumbleweed", "opensuse-slowroll") else "update"
+        args = ["zypper", "--non-interactive", command, "-y", "-l"]
+        if command == "dup":
+            args.append("--allow-vendor-change")
+        stream(args, ok_codes=(0, 102, 103))
     else:
         raise RuntimeError("Distribución no soportada.")
 
@@ -1703,8 +1898,9 @@ def _verify_pacman(packages):
     return missing
 
 
-def verify_codecs(packages):
-    if DRY_RUN:
+def verify_packages(packages, kind="paquetes"):
+    packages = list(packages)
+    if DRY_RUN or not packages:
         return
     if FAMILY in ("debian", "ubuntu"):
         missing = _verify_debian(packages)
@@ -1715,9 +1911,13 @@ def verify_codecs(packages):
     else:
         return
     if missing:
-        raise RuntimeError("No se pudieron verificar estos códecs: "
-                           + ", ".join(missing))
-    say("Códecs verificados correctamente.")
+        raise RuntimeError("No se pudieron verificar estos %s: %s"
+                           % (kind, ", ".join(missing)))
+    say("%s verificados correctamente." % kind.capitalize())
+
+
+def verify_codecs(packages):
+    verify_packages(packages, "códecs")
 
 
 def step_codecs(ctx):
@@ -1726,9 +1926,10 @@ def step_codecs(ctx):
         verify_codecs(["ffmpeg", "gstreamer1.0-plugins-bad",
                        "gstreamer1.0-plugins-ugly", "libavcodec-extra"])
     elif FAMILY == "fedora":
-        dnf_install(FEDORA_CODECS, extra=["--allowerasing"])
+        dnf_install(fedora_codecs_packages(), extra=["--allowerasing"])
         verify_codecs(["ffmpeg", "gstreamer1-plugins-bad-freeworld",
-                       "gstreamer1-plugins-ugly", "gstreamer1-libav"])
+                       "gstreamer1-plugins-ugly", fedora_libav_package(),
+                       "gstreamer1-plugin-openh264"])
     elif FAMILY == "arch":
         pacman_install(ARCH_CODECS)
         verify_codecs(["ffmpeg", "gst-plugins-bad", "gst-plugins-ugly",
@@ -1739,12 +1940,16 @@ def step_codecs(ctx):
         alias = suse_repo_alias(suse_repos(), "packman")
         if not alias and DRY_RUN:
             alias = "packman"
-        packman_packages = [
-            "gstreamer-plugins-bad-codecs",
-            "gstreamer-plugins-ugly-codecs",
-            "libheif-ffmpeg",
-            "pipewire-aptx",
-        ]
+        gst_codecs = []
+        if suse_packman_gstreamer_codecs():
+            gst_codecs = [
+                "gstreamer-plugins-bad-codecs",
+                "gstreamer-plugins-ugly-codecs",
+            ]
+        else:
+            say("Esta versión de openSUSE no tiene códecs de GStreamer en "
+                "Packman; se usan los de OSS.")
+        packman_packages = list(gst_codecs) + ["libheif-ffmpeg"]
         if ffmpeg:
             packman_packages.insert(0, ffmpeg)
         if rpm_installed("vlc"):
@@ -1757,26 +1962,75 @@ def step_codecs(ctx):
             return
         zypper_install(packman_packages,
                        extra=["--allow-vendor-change", "--from", alias])
-        verify_codecs([ffmpeg] if ffmpeg else [])
-        verify_codecs(["gstreamer-plugins-bad-codecs",
-                       "gstreamer-plugins-ugly-codecs"])
+        verify_codecs(([ffmpeg] if ffmpeg else [])
+                      + gst_codecs + ["libheif-ffmpeg"])
     else:
         raise RuntimeError("Distribución no soportada.")
+
+
+def step_audio(ctx):
+    if FAMILY in ("debian", "ubuntu"):
+        apt_install(DEBIAN_AUDIO)
+        verify_packages(DEBIAN_AUDIO, "paquetes de audio")
+    elif FAMILY == "fedora":
+        dnf_install(FEDORA_AUDIO, extra=["--allowerasing"])
+        verify_packages(FEDORA_AUDIO, "paquetes de audio")
+    elif FAMILY == "arch":
+        pacman_install(ARCH_AUDIO)
+        verify_packages(ARCH_AUDIO, "paquetes de audio")
+    elif FAMILY == "suse":
+        packages = suse_audio_packages()
+        zypper_install(packages, extra=["--force-resolution"])
+        verify_packages(packages, "paquetes de audio")
+    else:
+        raise RuntimeError("Distribución no soportada.")
+
+
+def apt_package_available(package):
+    code, out = run(["apt-cache", "show", package], timeout=30)
+    return code == 0 and "Package:" in out
+
+
+def _filter_available_apt(packages):
+    if DRY_RUN:
+        return list(packages)
+    available = [package for package in packages
+                 if apt_package_available(package)]
+    if not available:
+        return list(packages)
+    for package in packages:
+        if package not in available:
+            warn("No está disponible «%s» en los repositorios de APT; "
+                 "se omite." % package)
+    return available
 
 
 def step_vaapi(ctx):
+    verify = []
     if FAMILY in ("debian", "ubuntu"):
-        apt_install(DEBIAN_VAAPI)
+        packages = _filter_available_apt(DEBIAN_VAAPI)
+        apt_install(packages)
+        verify += packages
         if FAMILY == "ubuntu":
-            apt_install(["intel-media-va-driver-non-free"])
+            extra = _filter_available_apt(
+                ["intel-media-va-driver-non-free"])
+            apt_install(extra)
+            verify += extra
     elif FAMILY == "fedora":
-        dnf_install(FEDORA_VAAPI, extra=["--allowerasing"])
+        packages = fedora_vaapi_packages()
+        dnf_install(packages, extra=["--allowerasing"])
+        verify += packages
     elif FAMILY == "arch":
-        pacman_install(ARCH_VAAPI)
+        packages = ARCH_VAAPI
+        pacman_install(packages)
+        verify += packages
     elif FAMILY == "suse":
-        zypper_install(SUSE_VAAPI)
+        packages = SUSE_VAAPI
+        zypper_install(packages)
+        verify += packages
     else:
         raise RuntimeError("Distribución no soportada.")
+    verify_packages(verify, "paquetes de VA-API")
 
     if DRY_RUN:
         return
@@ -1804,32 +2058,22 @@ class Step:
 STEPS = [
     Step(
         "repos", "Repositorios",
-        "Repositorios complementarios", True, ALL_FAMILIES,
-        "No modifica los repositorios configurados: añade un archivo APT "
-        "complementario con los componentes que falten (Debian/Ubuntu), "
-        "instala RPM Fusion para tu versión (Fedora) o añade Packman si no "
-        "existe (openSUSE). En Arch solo comprueba [extra].",
+        "Repositorios base y complementarios", True, ALL_FAMILIES,
+        "Activa non-free/multiverse (Debian/Ubuntu), RPM Fusion (Fedora), "
+        "[extra] (Arch) o Packman y los repositorios estándar (openSUSE).",
         step_repos),
     Step(
-        "componentes", "Sistema",
-        "Componentes básicos y permisos de usuario", True, ALL_FAMILIES,
-        "Instala wl-clipboard (wl-copy) y pipewire-alsa si faltan, "
-        "necesarios para el portapapeles y el micrófono de aplicaciones de "
-        "transcripción; además crea y asegura ~/.local/bin, "
-        "~/.local/share/applications, ~/.config/autostart y "
-        "~/.config/systemd/user.",
-        step_components),
-    Step(
         "mirror", "Repositorios",
-        "Comprobar mirrors (solo lectura)", False, ALL_FAMILIES,
-        "Mide mirrors en Debian/Ubuntu sin reescribir fuentes ni "
-        "mirrorlist; en Fedora, Arch y openSUSE solo informa.",
+        "Usar los servidores más rápidos", True, ALL_FAMILIES,
+        "Mide mirrors oficiales y elige el más rápido en Debian/Ubuntu, "
+        "configura reflector en Arch y actualiza los índices en Fedora y "
+        "openSUSE.",
         step_mirror),
     Step(
         "arch_multilib", "Repositorios",
-        "Comprobar [multilib] (32 bits)", False, ("arch",),
-        "Solo Arch: comprueba si [multilib] está activo sin modificar "
-        "pacman.conf.",
+        "Activar [multilib] (32 bits)", False, ("arch",),
+        "Solo Arch: habilita los paquetes de 32 bits para Steam, Wine y "
+        "códecs de 32 bits.",
         step_arch_multilib),
     Step(
         "pkgopt", "Mantenimiento",
@@ -1838,12 +2082,26 @@ STEPS = [
         "Zypper.",
         step_pkgopt),
     Step(
+        "upgrade", "Mantenimiento",
+        "Actualizar el sistema", True, ALL_FAMILIES,
+        "Actualiza todos los paquetes instalados. Puede tardar bastante y "
+        "requerir un reinicio.",
+        step_upgrade),
+    Step(
         "codecs", "Multimedia",
         "Códecs de audio y vídeo", True, ALL_FAMILIES,
         "Instala FFmpeg, los complementos de GStreamer (good/bad/ugly), "
         "MP3, contenedores habituales y los códecs completos de Packman en "
         "openSUSE.",
         step_codecs),
+    Step(
+        "audio", "Multimedia",
+        "Audio y micrófono (PipeWire/ALSA)", True, ALL_FAMILIES,
+        "Instala PipeWire con soporte ALSA (pipewire-alsa), WirePlumber, "
+        "perfiles UCM/topología, plugins de ALSA y firmware SOF para "
+        "altavoces y micrófonos. Si había PulseAudio, se sustituye por "
+        "PipeWire (puede requerir cerrar sesión).",
+        step_audio),
     Step(
         "vaapi", "Multimedia",
         "Aceleración por hardware (VA-API/VDPAU)", True, ALL_FAMILIES,
@@ -1916,6 +2174,7 @@ def root_run(user, ids, dry):
             say("  - %s: %s" % (label, error))
         return 3
     say("Todos los pasos terminaron correctamente.")
+    reboot_hint()
     return 0
 
 
@@ -1970,10 +2229,6 @@ def print_check():
         except ImportError:
             say("Qt: no instalado (la interfaz gráfica no arrancará)")
     say("Familia detectada: %s" % FAMILY_LABELS.get(FAMILY, FAMILY))
-    say("wl-copy: %s" % ("instalado" if wl_copy_installed()
-                         else "no instalado"))
-    say("pipewire-alsa: %s" % ("instalado" if pipewire_alsa_installed()
-                               else "no instalado"))
 
 
 def run_self_tests():
@@ -1983,84 +2238,67 @@ def run_self_tests():
         tests.append((name, bool(condition)))
         say(("[OK] " if condition else "[FALLO] ") + name)
 
-    # --- Debian/Ubuntu: archivo complementario, sin tocar fuentes -------
     source = "deb http://deb.debian.org/debian bookworm main\n"
-    plan = plan_debian_complementary(
-        "debian", [("/etc/apt/sources.list", source)])
-    check("Debian 12: plan complementario sin modificar fuentes",
-          plan is not None
-          and plan["suite"] == "bookworm"
-          and plan["uri"] == "http://deb.debian.org/debian"
-          and plan["components"]
-          == ("contrib", "non-free", "non-free-firmware"))
-    check("Debian 12: el texto original no cambia",
-          source == "deb http://deb.debian.org/debian bookworm main\n")
-    text = build_debian_complementary_text(plan)
-    check("Debian 12: deb822 complementario válido",
-          "Types: deb\n" in text
-          and "URIs: http://deb.debian.org/debian\n" in text
-          and "Suites: bookworm\n" in text
-          and "Components: contrib non-free non-free-firmware\n" in text)
+    text, changed = _enable_list(source, DEBIAN_COMPONENTS, "debian")
+    check("Debian: componentes añadidos",
+          changed and "contrib" in text and "non-free-firmware" in text)
 
-    full = ("deb http://deb.debian.org/debian trixie main contrib "
-            "non-free non-free-firmware\n")
-    check("Debian 13: sin archivo complementario si ya está completo",
-          plan_debian_complementary(
-              "debian", [("/etc/apt/sources.list", full)]) is None)
+    source = ("deb http://security.debian.org/debian-security "
+              "bookworm-security main\n")
+    text, changed = _enable_list(source, DEBIAN_COMPONENTS, "debian")
+    check("Debian: seguridad intacta", not changed and text == source)
 
-    plan = plan_debian_complementary(
-        "debian",
-        [("/etc/apt/sources.list.d/debian.sources",
-          "Types: deb\n"
-          "URIs: http://ftp.es.debian.org/debian\n"
-          "Suites: testing\n"
-          "Components: main\n")])
-    check("Debian Testing: usa la suite y el mirror reales",
-          plan is not None and plan["suite"] == "testing"
-          and plan["uri"] == "http://ftp.es.debian.org/debian"
-          and "non-free-firmware" in plan["components"])
+    source = "deb cdrom:[Debian GNU/Linux]/ bookworm main\n"
+    text, changed = _enable_list(source, DEBIAN_COMPONENTS, "debian")
+    check("Debian: cdrom desactivado",
+          changed and text.lstrip().startswith("#"))
 
-    plan = plan_debian_complementary(
-        "debian",
-        [("/etc/apt/sources.list",
-          "deb http://deb.debian.org/debian bullseye main\n")])
-    check("Debian 11: no añade non-free-firmware",
-          plan is not None and plan["suite"] == "bullseye"
-          and "non-free" in plan["components"]
-          and "non-free-firmware" not in plan["components"])
+    source = ("Types: deb\n"
+              "URIs: http://deb.debian.org/debian\n"
+              "Suites: bookworm bookworm-updates\n"
+              "Components: main\n")
+    text, changed = _enable_deb822(source, DEBIAN_COMPONENTS, "debian")
+    check("Debian deb822: componentes",
+          changed and "Components: main contrib non-free non-free-firmware"
+          in text)
 
-    plan = plan_debian_complementary(
-        "debian",
-        [("/etc/apt/sources.list",
-          "deb http://deb.debian.org/debian trixie main\n"),
-         ("/etc/apt/sources.list.d/security.list",
-          "deb http://security.debian.org/debian-security "
-          "trixie-security main\n")])
-    check("Debian: la seguridad no se usa como suite principal",
-          plan is not None and plan["suite"] == "trixie")
+    source = ("Types: deb\n"
+              "URIs: http://security.debian.org/debian-security\n"
+              "Suites: bookworm-security\n"
+              "Components: main\n")
+    text, changed = _enable_deb822(source, DEBIAN_COMPONENTS, "debian")
+    check("Debian deb822: seguridad intacta", not changed)
 
-    plan = plan_debian_complementary(
-        "ubuntu",
-        [("/etc/apt/sources.list",
-          "deb http://archive.ubuntu.com/ubuntu noble main restricted\n")])
-    check("Ubuntu: añade universe y multiverse",
-          plan is not None and plan["suite"] == "noble"
-          and plan["components"] == ("universe", "multiverse"))
+    source = "deb http://archive.ubuntu.com/ubuntu noble main\n"
+    text, changed = _enable_list(source, UBUNTU_COMPONENTS, "ubuntu")
+    check("Ubuntu: multiverse añadido",
+          changed and "multiverse" in text)
 
-    full_ubuntu = ("deb http://archive.ubuntu.com/ubuntu noble main "
-                   "restricted universe multiverse\n")
-    check("Ubuntu: sin archivo si ya tiene los componentes",
-          plan_debian_complementary(
-              "ubuntu", [("/etc/apt/sources.list", full_ubuntu)]) is None)
+    source = "deb http://security.ubuntu.com/ubuntu noble-security main\n"
+    text, changed = _enable_list(source, UBUNTU_COMPONENTS, "ubuntu")
+    check("Ubuntu: componentes también en seguridad",
+          changed and "multiverse" in text)
+
+    source = "deb http://notubuntu.com/ubuntu noble main\n"
+    text, changed = _enable_list(source, UBUNTU_COMPONENTS, "ubuntu")
+    check("Ubuntu: dominio parecido no se confunde con oficial",
+          not changed and text == source)
+
+    source = ("deb [arch=amd64 signed-by=/usr/share/keyrings/docker.gpg] "
+              "https://download.docker.com/linux/debian bookworm stable\n")
+    text, changed = _enable_list(source, DEBIAN_COMPONENTS, "debian")
+    check("Debian: repositorio de terceros intacto",
+          not changed and text == source)
 
     source = ("deb http://deb.debian.org/debian bookworm main\n"
               "deb https://download.docker.com/linux/debian "
               "bookworm stable\n")
-    plan = plan_debian_complementary(
-        "debian", [("/etc/apt/sources.list", source)])
-    check("Debian: repositorio de terceros no aporta el mirror",
-          plan is not None
-          and "docker.com" not in plan["uri"])
+    text, changed = _enable_list(source, DEBIAN_COMPONENTS, "debian")
+    lines = text.splitlines()
+    check("Debian: solo se amplía la línea oficial",
+          changed and "non-free-firmware" in lines[0]
+          and lines[1] == ("deb https://download.docker.com/linux/debian "
+                           "bookworm stable"))
 
     bad_hosts = [
         "http://deb.debian.org@evil.example/debian",
@@ -2099,6 +2337,113 @@ def run_self_tests():
     check("Ubuntu: hosts oficiales aceptados",
           all(_is_official_uri(url, "ubuntu") for url in official_ubuntu))
 
+    source = ("Types: deb\n"
+              "URIs: http://deb.debian.org/debian "
+              "https://download.docker.com/linux/debian\n"
+              "Suites: bookworm\n"
+              "Components: main\n")
+    text, changed = _enable_deb822(source, DEBIAN_COMPONENTS, "debian")
+    check("Debian deb822: estrofa mixta intacta",
+          not changed and text == source)
+
+    source = ("Types: deb\n"
+              "URIs: http://deb.debian.org/debian\n"
+              "Suites: bookworm\n"
+              "Components: main\n"
+              "\n"
+              "Types: deb\n"
+              "URIs: https://download.docker.com/linux/debian\n"
+              "Suites: bookworm\n"
+              "Components: stable\n")
+    text, changed = _enable_deb822(source, DEBIAN_COMPONENTS, "debian")
+    first, second = text.split("\n\n")
+    check("Debian deb822: solo se toca la estrofa oficial",
+          changed and "non-free-firmware" in first
+          and second == source.split("\n\n")[1])
+
+    source = ("Types: deb\n"
+              "URIs: http://deb.debian.org/debian-security\n"
+              "Suites: trixie-security\n"
+              "Components: main\n")
+    text, changed = _enable_deb822(source, DEBIAN_COMPONENTS, "debian")
+    check("Debian deb822: seguridad en deb.debian.org intacta",
+          not changed and text == source)
+
+    check("APT: detección de mirror ignora comentarios y terceros",
+          not _apt_text_has_rewritable(
+              "# deb http://deb.debian.org/debian bookworm main\n"
+              "deb https://download.docker.com/linux/debian "
+              "bookworm stable\n", "debian", "list")
+          and _apt_text_has_rewritable(
+              "deb http://deb.debian.org/debian bookworm main\n",
+              "debian", "list"))
+
+    source = ("# deb http://deb.debian.org/debian bookworm main\n"
+              "deb http://deb.debian.org/debian bookworm main\n"
+              "deb https://download.docker.com/linux/debian "
+              "bookworm stable\n")
+    text = _rewrite_apt_text(source, "debian",
+                             "http://ftp.es.debian.org/debian")
+    lines = text.splitlines()
+    check("Debian: mirror no toca comentarios ni terceros",
+          lines[0] == "# deb http://deb.debian.org/debian bookworm main"
+          and "ftp.es.debian.org" in lines[1]
+          and lines[2] == ("deb https://download.docker.com/linux/debian "
+                           "bookworm stable"))
+
+    source = ("Types: deb\n"
+              "URIs: http://deb.debian.org/debian\n"
+              "Suites: bookworm\n"
+              "Components: main\n"
+              "# http://deb.debian.org/debian\n"
+              "\n"
+              "Types: deb\n"
+              "URIs: https://download.docker.com/linux/debian\n"
+              "Suites: bookworm\n"
+              "Components: stable\n")
+    text = _rewrite_apt_text(source, "debian",
+                             "http://ftp.es.debian.org/debian", "sources")
+    check("Debian deb822: mirror solo en la estrofa oficial",
+          "URIs: http://ftp.es.debian.org/debian" in text
+          and "# http://deb.debian.org/debian" in text
+          and "URIs: https://download.docker.com/linux/debian" in text)
+
+    source = ("Types: deb\n"
+              "URIs: http://deb.debian.org/debian "
+              "https://download.docker.com/linux/debian\n"
+              "Suites: bookworm\n"
+              "Components: main\n")
+    text = _rewrite_apt_text(source, "debian",
+                             "http://ftp.es.debian.org/debian", "sources")
+    check("Debian deb822: mirror respeta el URI de terceros",
+          "URIs: http://ftp.es.debian.org/debian "
+          "https://download.docker.com/linux/debian" in text)
+
+    text = _rewrite_apt_text(
+        "deb http://security.ubuntu.com/ubuntu noble-security main\n",
+        "ubuntu", "http://es.archive.ubuntu.com/ubuntu")
+    check("Ubuntu: reescritura no toca seguridad",
+          "security.ubuntu.com" in text
+          and "es.archive.ubuntu.com" not in text)
+
+    text = _rewrite_apt_text(
+        "deb http://deb.debian.org/debian bookworm main\n",
+        "debian", "http://ftp.es.debian.org/debian")
+    check("Debian: reescritura de mirror", "ftp.es.debian.org" in text)
+
+    text = _rewrite_apt_text(
+        "deb http://security.debian.org/debian-security "
+        "bookworm-security main\n",
+        "debian", "http://ftp.es.debian.org/debian")
+    check("Debian: reescritura no toca seguridad",
+          "security.debian.org" in text)
+
+    text = _rewrite_apt_text(
+        "deb http://archive.ubuntu.com/ubuntu noble main\n",
+        "ubuntu", "http://es.archive.ubuntu.com/ubuntu")
+    check("Ubuntu: reescritura de mirror",
+          "es.archive.ubuntu.com" in text)
+
     third_party_error = (
         "Err:1 https://download.docker.com/linux/debian bookworm InRelease\n"
         "  Could not resolve host\n"
@@ -2109,30 +2454,29 @@ def run_self_tests():
               "Err:1 http://deb.debian.org/debian bookworm InRelease\n",
               "debian"))
 
-    # --- pacman: solo lectura ------------------------------------------
     source = ("[options]\n"
               "#ParallelDownloads = 5\n"
               "\n"
               "#[extra]\n"
               "#Include = /etc/pacman.d/mirrorlist\n")
-    check("pacman: [extra] comentado se detecta sin modificar",
-          _pacman_repo_status(source, "extra") == "disabled"
-          and "#[extra]" in source)
-    source = ("[extra]\n"
-              "Include = /etc/pacman.d/mirrorlist\n"
-              "\n"
-              "[multilib]\n"
-              "Include = /etc/pacman.d/mirrorlist\n")
-    check("pacman: [extra] y [multilib] activos",
-          _pacman_repo_status(source, "extra") == "enabled"
-          and _pacman_repo_status(source, "multilib") == "enabled")
+    text, changed = _set_ini_value(
+        source, "options", "ParallelDownloads", "10",
+        sep=" = ", uncomment=True)
+    check("pacman: ParallelDownloads",
+          changed and "ParallelDownloads = 10" in text)
+    text, changed = _enable_pacman_repo(text, "extra")
+    check("pacman: [extra] activado", changed and "[extra]" in text
+          and "\n[extra]\nInclude = /etc/pacman.d/mirrorlist" in text)
+
     source = ("[extra]\n"
               "Server = https://mirror.example.invalid/$repo/os/$arch\n"
               "\n"
               "[custom]\n"
               "Server = https://repo.example.invalid/\n")
-    check("pacman: [extra] con Server propio se detecta activo",
-          _pacman_repo_status(source, "extra") == "enabled")
+    text, changed = _enable_pacman_repo(source, "extra")
+    check("pacman: [extra] con Server propio no se modifica",
+          not changed and text == source)
+
     source = "[main]\ngpgcheck=1\n# comentario\n"
     text, changed = _set_ini_value(
         source, "main", "max_parallel_downloads", "10")
@@ -2143,6 +2487,62 @@ def run_self_tests():
           _ffmpeg_major_for_lib("libavcodec61") == "ffmpeg-7")
     check("SUSE: ffmpeg-4 para libavcodec58_134",
           _ffmpeg_major_for_lib("libavcodec58_134") == "ffmpeg-4")
+
+    check("Fedora 43+: gstreamer1-plugin-libav",
+          "gstreamer1-plugin-libav" in fedora_codecs_packages("45")
+          and "gstreamer1-libav" not in fedora_codecs_packages("45"))
+    check("Fedora antiguo: gstreamer1-libav",
+          "gstreamer1-libav" in fedora_codecs_packages("42"))
+    check("Fedora: extras de GStreamer incluidos",
+          "gstreamer1-plugins-bad-free-extras" in
+          fedora_codecs_packages("45")
+          and "gstreamer1-plugins-ugly-free" in
+          fedora_codecs_packages("45"))
+    check("Fedora 43: VAAPI con paquetes antiguos",
+          "mesa-vdpau-drivers-freeworld" in fedora_vaapi_packages("43")
+          and "libvdpau-va-gl" in fedora_vaapi_packages("43"))
+    check("Fedora 44+: VAAPI sin paquetes retirados",
+          "mesa-vdpau-drivers-freeworld" not in fedora_vaapi_packages("44")
+          and "libvdpau-va-gl" not in fedora_vaapi_packages("44"))
+    check("Fedora: override de repositorios",
+          "[rpmfusion-free]\nenabled=1\n" in
+          fedora_repo_override_text(["rpmfusion-free"]))
+    source = ("[rpmfusion-free]\nname=Free\nenabled=0\n\n"
+              "[rpmfusion-free-updates]\nenabled=0\n")
+    text, changed, found = _enable_repo_sections(
+        source, ["rpmfusion-free"])
+    check("Fedora: habilitar repositorio en .repo",
+          changed and found == {"rpmfusion-free"}
+          and "[rpmfusion-free]\nname=Free\nenabled=1\n" in text
+          and "[rpmfusion-free-updates]\nenabled=0\n" in text)
+    check("Audio: pipewire-alsa en todas las familias",
+          all("pipewire-alsa" in packages for packages in (
+              DEBIAN_AUDIO, FEDORA_AUDIO, ARCH_AUDIO,
+              suse_audio_packages({"ID": "opensuse-tumbleweed",
+                                   "VERSION_ID": "20261231"}),
+              suse_audio_packages({"ID": "opensuse-leap",
+                                   "VERSION_ID": "15.6"}),
+              suse_audio_packages({"ID": "opensuse-leap",
+                                   "VERSION_ID": "16.0"}))))
+    check("Audio: sin conflictos en openSUSE",
+          "alsa-plugins-pulse" not in
+          suse_audio_packages({"ID": "opensuse-tumbleweed"}))
+    check("Audio: alsa-topology-conf según versión openSUSE",
+          "alsa-topology-conf" in
+          suse_audio_packages({"ID": "opensuse-tumbleweed"})
+          and "alsa-topology-conf" not in
+          suse_audio_packages({"ID": "opensuse-leap",
+                               "VERSION_ID": "16.0"}))
+    check("Audio: Fedora no mezcla firmware incompatible",
+          "alsa-sof-firmware" in FEDORA_AUDIO
+          and "alsa-firmware" not in FEDORA_AUDIO)
+    check("SUSE: códecs GStreamer de Packman según versión",
+          not suse_packman_gstreamer_codecs(
+              {"ID": "opensuse-leap", "VERSION_ID": "15.6"})
+          and suse_packman_gstreamer_codecs(
+              {"ID": "opensuse-leap", "VERSION_ID": "16.0"})
+          and suse_packman_gstreamer_codecs(
+              {"ID": "opensuse-tumbleweed", "VERSION_ID": "20261231"}))
 
     failed = [name for name, ok in tests if not ok]
     say("")
@@ -2218,8 +2618,9 @@ def run_gui():
             root.addWidget(title)
 
             subtitle = W.QLabel(
-                "Repositorios, gestor de paquetes y códecs. "
-                "Pulsa «Iniciar» y se pedirá la contraseña de administrador.")
+                "Repositorios, actualizaciones, gestor de paquetes, códecs y "
+                "audio. Pulsa «Iniciar» y se pedirá la contraseña de "
+                "administrador.")
             subtitle.setWordWrap(True)
             subtitle.setStyleSheet("color: palette(mid);")
             root.addWidget(subtitle)
@@ -2561,37 +2962,40 @@ def run_gui():
         def show_details(self):
             descriptions = {
                 "repos": (
-                    "Se han preparado los repositorios complementarios sin "
-                    "modificar los que ya tenías configurados: los códecs y "
-                    "los paquetes se descargan desde las fuentes "
-                    "oficiales de tu versión."),
+                    "Se han preparado los repositorios de software. Así el "
+                    "equipo puede descargar códecs y actualizaciones desde "
+                    "las fuentes correctas."),
                 "mirror": (
-                    "Se han comprobado los servidores disponibles en modo "
-                    "solo lectura, sin cambiar los repositorios ni los "
-                    "mirrors configurados."),
+                    "Se han actualizado las listas de servidores para que las "
+                    "descargas se hagan desde una fuente rápida y disponible."),
                 "pkgopt": (
-                    "Se ha optimizado el gestor de paquetes (sin tocar "
-                    "repositorios ni pacman.conf) para descargar varios "
-                    "archivos a la vez y reintentar si una descarga falla."),
-                "componentes": (
-                    "Se han instalado los componentes que faltaban para el "
-                    "escritorio: wl-clipboard (wl-copy) para el portapapeles "
-                    "en Wayland y pipewire-alsa para que las aplicaciones "
-                    "detecten el micrófono y el audio de PipeWire. También se "
-                    "han dejado las carpetas de usuario con permisos seguros."),
+                    "Se ha configurado el gestor de paquetes para descargar "
+                    "varios archivos a la vez y reintentar si una descarga "
+                    "falla."),
+                "upgrade": (
+                    "Se han actualizado los paquetes del sistema a sus "
+                    "versiones más recientes. Si se actualizó el kernel, es "
+                    "recomendable reiniciar el equipo."),
                 "codecs": (
                     "Se han instalado los códecs de audio y vídeo: FFmpeg, "
                     "los complementos de GStreamer, MP3 y los formatos "
                     "modernos. Con esto deberías poder reproducir la mayoría "
                     "de archivos multimedia y los vídeos de los juegos."),
+                "audio": (
+                    "Se han instalado PipeWire con soporte ALSA "
+                    "(pipewire-alsa), WirePlumber, los perfiles UCM y de "
+                    "topología, los plugins de ALSA y el firmware SOF para "
+                    "altavoces y micrófonos. Si había PulseAudio, se ha "
+                    "sustituido por PipeWire; si el sonido no aparece, cierra "
+                    "sesión y vuelve a entrar."),
                 "vaapi": (
                     "Se ha instalado la aceleración por hardware para vídeo "
                     "en tarjetas Intel/AMD y las herramientas para "
                     "comprobarla. Ayuda a reproducir vídeo con menos esfuerzo "
                     "del procesador."),
                 "arch_multilib": (
-                    "Se ha comprobado el repositorio [multilib] de 32 bits "
-                    "sin modificar /etc/pacman.conf."),
+                    "Se han activado los paquetes de 32 bits para "
+                    "aplicaciones y juegos que todavía los necesitan."),
             }
             done = [step for step in self.steps
                     if self.states.get(step.id) == "done"]

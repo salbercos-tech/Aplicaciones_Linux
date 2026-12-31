@@ -35,6 +35,7 @@ Requisitos:
 Uso:
   python3 snapper_manager.py
   python3 snapper_manager.py --setup   # fuerza la ventana de preparación
+  python3 snapper_manager.py --dark    # fuerza el tema oscuro (--light: tema claro)
 """
 
 import glob
@@ -179,133 +180,129 @@ def is_opensuse(os_release_path="/etc/os-release"):
 
 # Icono de 64x64 incrustado en base64 para que este .py sea autosuficiente.
 APP_ICON_PNG_B64 = (
-    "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"
+    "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"
 )
 
 
@@ -316,25 +313,30 @@ def make_app_icon(master):
     except tk.TclError:
         pass
     image = tk.PhotoImage(master=master, width=64, height=64)
-    orange = "#f97316"
     white = "#fff7ed"
+    for y1, y2, color in (
+        (0, 14, "#2b3f5c"),
+        (14, 28, "#1f2d43"),
+        (28, 44, "#172234"),
+        (44, 64, "#0e1525"),
+    ):
+        image.put(color, to=(0, y1, 64, y2))
+    image.put("#0f766e", to=(19, 12, 45, 27))
+    image.put("#22d3ee", to=(15, 17, 49, 33))
+    image.put("#fb923c", to=(11, 22, 53, 55))
+    image.put("#ea580c", to=(11, 49, 53, 55))
+    # Flecha circular de restaurar (aproximación con bloques)
     for x1, y1, x2, y2 in (
-        (12, 4, 52, 8),
-        (8, 8, 56, 12),
-        (4, 12, 60, 52),
-        (8, 52, 56, 56),
-        (12, 56, 52, 60),
+        (32, 31, 36, 35),
+        (28, 35, 38, 39),
+        (26, 39, 40, 47),
+        (32, 47, 36, 51),
+        (25, 38, 29, 42),
+        (37, 36, 41, 40),
+        (30, 41, 35, 46),
     ):
-        image.put(orange, to=(x1, y1, x2, y2))
-    for bounds in (
-        (18, 15, 46, 19),
-        (18, 15, 22, 49),
-        (42, 15, 46, 49),
-        (18, 45, 46, 49),
-        (25, 25, 39, 28),
-        (25, 33, 39, 36),
-    ):
-        image.put(white, to=bounds)
+        image.put(white, to=(x1, y1, x2, y2))
+    image.put("#fb923c", to=(31, 43, 34, 46))
     return image
 
 
@@ -557,44 +559,59 @@ def snap_list(config):
     return snaps
 
 
-def snap_create(config, description):
-    """Crea un snapshot manual (tipo single) con la descripción indicada."""
+def snap_create(config, description, regenerate_grub=False):
+    """Crea un snapshot manual (tipo single) con la descripción indicada.
+
+    Si regenerate_grub es True, regenera GRUB en la misma elevación para que
+    la contraseña de administrador se pida una sola vez.
+    """
     desc = description.replace("\n", " ").strip() or DEFAULT_DESCRIPTION
-    run_cmd(
+    commands = [["snapper", "-c", config, "create", "-t", "single", "-d", desc]]
+    if regenerate_grub:
+        grub_cmd = grub_mkconfig_command()
+        if grub_cmd is not None:
+            commands.append(grub_cmd)
+    if len(commands) == 1:
+        run_cmd(commands[0], privileged=True)
+    else:
+        run_privileged_commands(commands)
+
+
+def snap_init_and_create(description, config="root", subvolume="/",
+                         regenerate_grub=False):
+    """Crea la configuración inicial de Snapper, el primer snapshot y GRUB en una elevación."""
+    desc = description.replace("\n", " ").strip() or DEFAULT_DESCRIPTION
+    commands = [
+        ["snapper", "-c", config, "create-config", subvolume],
         ["snapper", "-c", config, "create", "-t", "single", "-d", desc],
+    ]
+    if regenerate_grub:
+        grub_cmd = grub_mkconfig_command()
+        if grub_cmd is not None:
+            commands.append(grub_cmd)
+    return run_privileged_commands(commands)
+
+
+def snap_delete(config, number, regenerate_grub=False):
+    """Elimina un snapshot y, si se indica, regenera GRUB en la misma elevación."""
+    commands = [["snapper", "-c", config, "delete", str(number)]]
+    if regenerate_grub:
+        grub_cmd = grub_mkconfig_command()
+        if grub_cmd is not None:
+            commands.append(grub_cmd)
+    if len(commands) == 1:
+        run_cmd(commands[0], privileged=True)
+    else:
+        run_privileged_commands(commands)
+
+
+def snap_modify_description(config, number, description):
+    """Cambia la etiqueta/descripción de un snapshot existente."""
+    desc = description.replace("\n", " ").strip()
+    run_cmd(
+        ["snapper", "-c", config, "modify", "-d", desc, str(number)],
         privileged=True,
     )
-
-
-def snap_init_and_create(description, config="root", subvolume="/"):
-    """Crea la configuración inicial de Snapper y el primer snapshot en una sola elevación."""
-    snapper = find_cmd("snapper") or "snapper"
-    desc = description.replace("\n", " ").strip() or DEFAULT_DESCRIPTION
-    script = "\n".join([
-        "#!/bin/sh",
-        "set -e",
-        f"{shlex.quote(snapper)} -c {shlex.quote(config)} create-config {shlex.quote(subvolume)}",
-        f"{shlex.quote(snapper)} -c {shlex.quote(config)} create -t single -d {shlex.quote(desc)}",
-        "",
-    ])
-    path = None
-    try:
-        with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=False,
-                                         encoding="utf-8") as fh:
-            fh.write(script)
-            path = fh.name
-        os.chmod(path, 0o700)
-        return run_cmd(["/bin/sh", path], privileged=True)
-    finally:
-        if path:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-
-
-def snap_delete(config, number):
-    run_cmd(["snapper", "-c", config, "delete", str(number)], privileged=True)
 
 
 def snap_rollback(config, number):
@@ -745,6 +762,21 @@ def setup_needed():
         or not grub_integration_ready()
         or tk is None
     )
+
+
+def _shell_command(args):
+    """Convierte una lista de argumentos en una orden de shell segura."""
+    exe = find_cmd(args[0]) or args[0]
+    return " ".join(shlex.quote(str(part)) for part in [exe, *args[1:]])
+
+
+def run_privileged_commands(commands, timeout=900):
+    """Ejecuta varias órdenes como root con una sola autenticación."""
+    if not commands:
+        return ""
+    lines = ["#!/usr/bin/env bash", "set -euo pipefail"]
+    lines.extend(_shell_command(args) for args in commands)
+    return run_privileged_script("\n".join(lines) + "\n", timeout=timeout)
 
 
 def run_privileged_script(script_text, timeout=900):
@@ -974,6 +1006,21 @@ systemctl restart grub-btrfsd.service || true
 
 if QtCore is not None:
 
+    def _qt_is_dark(widget):
+        """True si el tema activo tiene un fondo oscuro."""
+        palette = widget.palette()
+        return palette.color(QtGui.QPalette.ColorRole.Window).lightness() < 128
+
+    def _qt_secondary_text(widget):
+        """Color de texto secundario legible sobre el fondo actual (claro u oscuro)."""
+        palette = widget.palette()
+        text = palette.color(QtGui.QPalette.ColorRole.WindowText)
+        window = palette.color(QtGui.QPalette.ColorRole.Window)
+        r = round(text.red() * 0.72 + window.red() * 0.28)
+        g = round(text.green() * 0.72 + window.green() * 0.28)
+        b = round(text.blue() * 0.72 + window.blue() * 0.28)
+        return QtGui.QColor(r, g, b).name()
+
     class SetupStepWidget(QtWidgets.QFrame):
         """Fila de un paso: punto circular + título/nota + estado."""
 
@@ -996,10 +1043,12 @@ if QtCore is not None:
             text_layout.setSpacing(2)
             self.label = QtWidgets.QLabel(f"<b>{label}</b>")
             self.note = QtWidgets.QLabel(note)
-            self.note.setStyleSheet("color: palette(mid); font-size: 11px;")
+            self.note.setStyleSheet(
+                f"color: {_qt_secondary_text(self)}; font-size: 11px;")
             self.note.setWordWrap(True)
             self.status = QtWidgets.QLabel("Pendiente")
-            self.status.setStyleSheet("color: palette(mid); font-size: 11px;")
+            self.status.setStyleSheet(
+                f"color: {_qt_secondary_text(self)}; font-size: 11px;")
 
             text_layout.addWidget(self.label)
             text_layout.addWidget(self.status)
@@ -1009,15 +1058,20 @@ if QtCore is not None:
             self.set_state("pending")
 
         def set_state(self, state):
+            dark = _qt_is_dark(self)
+            secondary = _qt_secondary_text(self)
+            warning_text = "#ffc857" if dark else "#b8860b"
+            success_text = "#34c759" if dark else "#1e8449"
+            error_text = "#ff6b6b" if dark else "#c0392b"
             styles = {
                 "pending": ("#b8bec6", "#e3e7ec", QtGui.QColor(184, 190, 198, 120),
-                            "Pendiente", "palette(mid)", "palette(mid)"),
+                            "Pendiente", "palette(mid)", secondary),
                 "running": ("#f5c542", "#ffe9a3", QtGui.QColor(245, 197, 66, 200),
-                            "En curso…", "#f5c542", "#b8860b"),
+                            "En curso…", "#f5c542", warning_text),
                 "done": ("#34c759", "#b7f0c8", QtGui.QColor(52, 199, 89, 190),
-                         "Completado", "#34c759", "#1e8449"),
+                         "Completado", "#34c759", success_text),
                 "error": ("#e74c3c", "#ffb3aa", QtGui.QColor(231, 76, 60, 190),
-                          "Error", "#e74c3c", "#c0392b"),
+                          "Error", "#e74c3c", error_text),
             }
             background, border, glow, text, frame_border, text_color = styles[state]
             self.ui_state = state
@@ -1081,12 +1135,12 @@ if QtCore is not None:
                 "Pulsa «Iniciar» y se pedirá la contraseña de administrador. "
                 "Al terminar se abrirá la ventana principal de Snapper Manager.")
             self.subtitle.setWordWrap(True)
-            self.subtitle.setStyleSheet("color: palette(mid);")
+            self.subtitle.setStyleSheet(f"color: {_qt_secondary_text(self)};")
             root.addWidget(self.subtitle)
 
             self.headline = QtWidgets.QLabel("Comprobando el sistema…")
             self.headline.setWordWrap(True)
-            self.headline.setStyleSheet("color: palette(mid);")
+            self.headline.setStyleSheet(f"color: {_qt_secondary_text(self)};")
             root.addWidget(self.headline)
 
             self.card = QtWidgets.QFrame()
@@ -1130,8 +1184,8 @@ if QtCore is not None:
             self.btn_start.setStyleSheet(
                 "QPushButton { border: 2px solid #3498db; border-radius: 8px; "
                 "padding: 6px 16px; font-weight: bold; }"
-                "QPushButton:disabled { border-color: #95a5a6; color: #7f8c8d; "
-                "font-weight: normal; }")
+                f"QPushButton:disabled {{ border-color: #95a5a6; "
+                f"color: {_qt_secondary_text(self)}; font-weight: normal; }}")
             footer_layout.addWidget(self.btn_start)
 
             self.btn_details = QtWidgets.QPushButton("Detalles")
@@ -1162,10 +1216,14 @@ if QtCore is not None:
             config_ok = snapper_configured()
             grub_ok = grub_integration_ready()
 
+            dark = _qt_is_dark(self)
+            ok_color = "#34c759" if dark else "#27ae60"
+            no_color = "#ff6b6b" if dark else "#c0392b"
+
             def si_no(ok):
                 if ok:
-                    return "<span style='color:#27ae60;'>SI</span>"
-                return "<span style='color:#c0392b;'>NO</span>"
+                    return f"<span style='color:{ok_color};'>SI</span>"
+                return f"<span style='color:{no_color};'>NO</span>"
 
             info = (
                 f"Distribución: {family}  |  Btrfs en raíz: {si_no(btrfs_root)}  |  "
@@ -1281,8 +1339,11 @@ if QtCore is not None:
         def _finish_success(self):
             self.completed = True
             self.busy = False
+            dark = _qt_is_dark(self)
+            success_color = "#34c759" if dark else "#1e8449"
             self.headline.setText("● Asistente completado")
-            self.headline.setStyleSheet("color: #1e8449; font-weight: 600;")
+            self.headline.setStyleSheet(
+                f"color: {success_color}; font-weight: 600;")
             self.footer_label.setText(
                 "<span style='color:#34c759;'>●</span> "
                 "Sistema listo. Abriendo Snapper Manager…")
@@ -1295,10 +1356,14 @@ if QtCore is not None:
         def _finish_error(self, message, failed_step=None):
             if failed_step:
                 self.set_step_state(failed_step, "error")
+            dark = _qt_is_dark(self)
+            error_color = "#ff6b6b" if dark else "#c0392b"
+            footer_dot = "#ff6b6b" if dark else "#e74c3c"
             self.headline.setText("● No se pudo completar")
-            self.headline.setStyleSheet("color: #c0392b; font-weight: 600;")
+            self.headline.setStyleSheet(
+                f"color: {error_color}; font-weight: 600;")
             self.footer_label.setText(
-                f"<span style='color:#e74c3c;'>●</span> {message}")
+                f"<span style='color:{footer_dot};'>●</span> {message}")
             self.btn_start.hide()
             self.btn_details.show()
             self.btn_close.show()
@@ -1310,16 +1375,21 @@ if QtCore is not None:
             errors = [sid for sid, row in self.rows.items() if row.ui_state == "error"]
             pending = [sid for sid, row in self.rows.items()
                        if sid not in done and sid not in errors]
+            dark = _qt_is_dark(self)
+            secondary = _qt_secondary_text(self)
+            success_color = "#34c759" if dark else "#1e8449"
+            error_color = "#ff6b6b" if dark else "#e74c3c"
+            warning_color = "#ffc857" if dark else "#b8860b"
 
             if errors:
                 headline = f"El asistente terminó, pero {len(errors)} parte(s) no se pudo completar."
-                color = "#e74c3c"
+                color = error_color
             elif pending:
                 headline = "El asistente no llegó a completarse."
-                color = "#f5c542"
+                color = warning_color
             else:
                 headline = "¡Todo ha ido bien!"
-                color = "#34c759"
+                color = success_color
 
             parts = [
                 f"<h2 style='color:{color};'>{headline}</h2>",
@@ -1331,23 +1401,23 @@ if QtCore is not None:
             for step_id, label, _note in self.steps:
                 state = self.rows[step_id].ui_state
                 if state == "done":
-                    status, status_color = "Correcto", "#34c759"
+                    status, status_color = "Correcto", success_color
                     explanation = "Esta tarea terminó correctamente."
                 elif state == "error":
-                    status, status_color = "No se pudo completar", "#e74c3c"
+                    status, status_color = "No se pudo completar", error_color
                     explanation = "Esta tarea no se pudo completar."
                 else:
-                    status, status_color = "No se ejecutó", "#b8bec6"
+                    status, status_color = "No se ejecutó", secondary
                     explanation = "Esta tarea no llegó a ejecutarse."
                 parts.append(
                     "<p style='margin-bottom:2px;'>"
                     f"<span style='color:{status_color};'>●</span> <b>{label}</b> "
                     f"<span style='color:{status_color};'>— {status}</span></p>"
-                    f"<p style='margin-top:0px; color:#8a8f98;'>{explanation}</p>"
+                    f"<p style='margin-top:0px; color:{secondary};'>{explanation}</p>"
                 )
             parts.append("<hr>")
             parts.append(
-                "<p style='color:#8a8f98;'>Recomendación: si restauras un snapshot con "
+                f"<p style='color:{secondary};'>Recomendación: si restauras un snapshot con "
                 "Snapper, reinicia el equipo para arrancar el sistema restaurado. "
                 "Comprueba que GRUB muestra las entradas de snapshots.</p>")
 
@@ -1397,11 +1467,210 @@ def run_setup_assistant():
 
 
 # ---------------------------------------------------------------------------
+# Tema claro / oscuro para la interfaz Tk
+# ---------------------------------------------------------------------------
+
+LIGHT_THEME = {
+    "bg": "#f6f7f9",
+    "surface": "#ffffff",
+    "surface_alt": "#eef1f5",
+    "surface_odd": "#f7f9fb",
+    "border": "#d5d9e0",
+    "text": "#1f2937",
+    "text_muted": "#4b5563",
+    "text_faint": "#6b7280",
+    "text_disabled": "#6b7280",
+    "heading_bg": "#eef1f5",
+    "heading_active": "#e2e8f0",
+    "button_bg": "#ffffff",
+    "button_active": "#eef2f7",
+    "button_pressed": "#e2e8f0",
+    "input_bg": "#ffffff",
+    "input_fg": "#1f2937",
+    "select_bg": "#0d7490",
+    "select_fg": "#ffffff",
+    "status_bg": "#eef1f5",
+    "status_fg": "#4b5563",
+    "notice_bg": "#fff4e5",
+    "notice_fg": "#7c2d12",
+    "scroll_trough": "#eef1f5",
+    "scroll_thumb": "#c3c9d2",
+    "scroll_active": "#a9b1bd",
+    "arrow": "#4b5563",
+    "text_bg": "#ffffff",
+    "text_fg": "#1f2937",
+}
+
+DARK_THEME = {
+    "bg": "#1e2024",
+    "surface": "#24272e",
+    "surface_alt": "#2b2f37",
+    "surface_odd": "#23262d",
+    "border": "#3a3f4a",
+    "text": "#e6e8ec",
+    "text_muted": "#b9bfca",
+    "text_faint": "#9ba3b0",
+    "text_disabled": "#8b93a1",
+    "heading_bg": "#2b2f37",
+    "heading_active": "#363b46",
+    "button_bg": "#2a2e36",
+    "button_active": "#343943",
+    "button_pressed": "#3d424e",
+    "input_bg": "#262a31",
+    "input_fg": "#e6e8ec",
+    "select_bg": "#1f7a96",
+    "select_fg": "#ffffff",
+    "status_bg": "#181a1f",
+    "status_fg": "#c3c8d2",
+    "notice_bg": "#3a2a16",
+    "notice_fg": "#ffd7a8",
+    "scroll_trough": "#23262d",
+    "scroll_thumb": "#4a505c",
+    "scroll_active": "#5d6472",
+    "arrow": "#c3c8d2",
+    "text_bg": "#181a1f",
+    "text_fg": "#e6e8ec",
+}
+
+
+def _color_luminance(rgb):
+    r, g, b = rgb
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def _parse_color_rgb(value):
+    """Convierte '#rrggbb' o 'r,g,b' / 'r g b' en una tupla RGB."""
+    value = value.strip().strip("\"'")
+    if value.startswith("#") and len(value) == 7:
+        try:
+            return tuple(int(value[i:i + 2], 16) for i in (1, 3, 5))
+        except ValueError:
+            return None
+    parts = [part for part in re.split(r"[,\s]+", value) if part]
+    if len(parts) == 3:
+        try:
+            return tuple(int(part) for part in parts)
+        except ValueError:
+            return None
+    return None
+
+
+def _kde_prefers_dark():
+    """Lee kdeglobals: True/False según el fondo de ventana, None si no hay datos."""
+    config_home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    path = os.path.join(config_home, "kdeglobals")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            section = ""
+            for raw in fh:
+                line = raw.strip()
+                if line.startswith("[") and line.endswith("]"):
+                    section = line[1:-1]
+                    continue
+                if "=" not in line or line.startswith("#"):
+                    continue
+                key, value = line.split("=", 1)
+                key, value = key.strip(), value.strip()
+                if section == "General" and key == "ColorScheme":
+                    if "dark" in value.lower():
+                        return True
+                if (section in ("Colors:Window", "Colors:View")
+                        and key == "BackgroundNormal"):
+                    rgb = _parse_color_rgb(value)
+                    if rgb is not None:
+                        return _color_luminance(rgb) < 128
+    except OSError:
+        pass
+    return None
+
+
+def _gtk_settings_prefer_dark():
+    """Lee settings.ini de GTK 3/4; None si no hay una preferencia clara."""
+    config_home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    result = None
+    for folder in ("gtk-3.0", "gtk-4.0"):
+        path = os.path.join(config_home, folder, "settings.ini")
+        try:
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if line.startswith("[") or "=" not in line or line.startswith("#"):
+                        continue
+                    key, value = line.split("=", 1)
+                    key, value = key.strip(), value.strip().lower()
+                    if key == "gtk-application-prefer-dark-theme":
+                        if value in ("1", "true", "yes", "on"):
+                            return True
+                        if value in ("0", "false", "no", "off"):
+                            result = False
+                    elif key == "gtk-theme-name" and value:
+                        if "dark" in value:
+                            return True
+                        if result is None:
+                            result = False
+        except OSError:
+            continue
+    return result
+
+
+def _gsettings_prefers_dark():
+    """Consulta color-scheme de GNOME/GTK; None si no está definido."""
+    if not have("gsettings"):
+        return None
+    try:
+        proc = subprocess.run(
+            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+            capture_output=True, text=True, timeout=2, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    value = proc.stdout.strip().strip("\"'").lower()
+    if value == "prefer-dark":
+        return True
+    if value == "prefer-light":
+        return False
+    return None
+
+
+def system_prefers_dark():
+    """Detecta si el escritorio está configurado en modo oscuro."""
+    env_value = (os.environ.get("SNAPPER_MANAGER_THEME")
+                 or os.environ.get("APP_THEME") or "").strip().lower()
+    if env_value in ("dark", "oscuro"):
+        return True
+    if env_value in ("light", "claro"):
+        return False
+    gtk_theme = os.environ.get("GTK_THEME", "").lower()
+    if "dark" in gtk_theme:
+        return True
+    gsettings_value = _gsettings_prefers_dark()
+    if gsettings_value is not None:
+        return gsettings_value
+    kde_value = _kde_prefers_dark()
+    if kde_value is not None:
+        return kde_value
+    gtk_value = _gtk_settings_prefer_dark()
+    if gtk_value is not None:
+        return gtk_value
+    return False
+
+
+def resolve_dark_mode(theme=None):
+    """Resuelve el modo oscuro desde un valor explícito, el entorno o el sistema."""
+    if theme is None:
+        return system_prefers_dark()
+    if isinstance(theme, bool):
+        return theme
+    return str(theme).strip().lower() in ("dark", "oscuro", "1", "true", "yes", "on")
+
+
+# ---------------------------------------------------------------------------
 # Interfaz gráfica (ventana principal en tkinter)
 # ---------------------------------------------------------------------------
 
 class SnapperManagerApp(tk.Tk if tk is not None else object):
-    def __init__(self):
+    def __init__(self, theme=None):
         super().__init__(className="SnapperManager")
         self.title(APP_NAME)
         self._icon_image = make_app_icon(self)
@@ -1409,11 +1678,14 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
         self.is_opensuse = is_opensuse()
         self.geometry("1040x620")
         self.minsize(840, 500)
+        self.dark_mode = resolve_dark_mode(theme)
+        self.colors = DARK_THEME if self.dark_mode else LIGHT_THEME
         self._setup_style()
 
         self._configs = {}          # nombre de configuración -> subvolumen
         self.snapshots = []
         self.config_var = tk.StringVar()
+        self.dark_var = tk.BooleanVar(value=self.dark_mode)
 
         self._build_ui()
         self.refresh_configs()
@@ -1448,44 +1720,192 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
                 except tk.TclError:
                     pass
 
-        bg = "#f6f7f9"
+        self.colors = DARK_THEME if self.dark_mode else LIGHT_THEME
+        self._apply_theme(style)
+
+    def _apply_theme(self, style):
+        """Aplica la paleta activa a estilos ttk, widgets clásicos y diálogos."""
+        pal = self.colors
+        bg = pal["bg"]
+        self.configure(bg=bg)
+        for pattern, value in (
+            ("*Background", bg),
+            ("*Foreground", pal["text"]),
+            ("*activeBackground", pal["button_active"]),
+            ("*activeForeground", pal["text"]),
+            ("*highlightBackground", bg),
+            ("*highlightColor", pal["select_bg"]),
+            ("*selectBackground", pal["select_bg"]),
+            ("*selectForeground", pal["select_fg"]),
+            ("*insertBackground", pal["text"]),
+            ("*disabledForeground", pal["text_disabled"]),
+            ("*Entry.background", pal["input_bg"]),
+            ("*Entry.foreground", pal["input_fg"]),
+            ("*Entry.selectBackground", pal["select_bg"]),
+            ("*Entry.selectForeground", pal["select_fg"]),
+            ("*Text.background", pal["text_bg"]),
+            ("*Text.foreground", pal["text_fg"]),
+            ("*Listbox.background", pal["surface"]),
+            ("*Listbox.foreground", pal["text"]),
+            ("*Listbox.selectBackground", pal["select_bg"]),
+            ("*Listbox.selectForeground", pal["select_fg"]),
+            ("*TCombobox*Listbox.background", pal["surface"]),
+            ("*TCombobox*Listbox.foreground", pal["text"]),
+            ("*TCombobox*Listbox.selectBackground", pal["select_bg"]),
+            ("*TCombobox*Listbox.selectForeground", pal["select_fg"]),
+        ):
+            self.option_add(pattern, value)
+
+        style.configure(
+            ".",
+            background=bg,
+            foreground=pal["text"],
+            fieldbackground=pal["input_bg"],
+            troughcolor=pal["scroll_trough"],
+            bordercolor=pal["border"],
+            selectbackground=pal["select_bg"],
+            selectforeground=pal["select_fg"],
+        )
         style.configure("TFrame", background=bg)
-        style.configure("TLabel", background=bg)
-        style.configure("TLabelframe", background=bg)
-        style.configure("TLabelframe.Label", background=bg, foreground="#374151")
-        style.configure("TCheckbutton", background=bg)
-        style.map("TCheckbutton", background=[("active", bg)])
-        style.configure("TButton", padding=(14, 7), background="#ffffff",
-                        bordercolor="#d5d9e0", lightcolor="#ffffff",
-                        darkcolor="#ffffff")
+        style.configure("TLabel", background=bg, foreground=pal["text"])
+        style.configure("Muted.TLabel", background=bg,
+                        foreground=pal["text_muted"])
+        style.configure("Faint.TLabel", background=bg,
+                        foreground=pal["text_faint"])
+        style.configure("TSeparator", background=pal["border"])
+        style.configure("TLabelframe", background=bg,
+                        bordercolor=pal["border"],
+                        lightcolor=pal["border"], darkcolor=pal["border"])
+        style.configure("TLabelframe.Label", background=bg,
+                        foreground=pal["text"])
+        style.configure("TCheckbutton", background=bg, foreground=pal["text"],
+                        indicatorbackground=pal["input_bg"],
+                        indicatorforeground=pal["text"],
+                        upperbordercolor=pal["border"],
+                        lowerbordercolor=pal["border"])
+        style.map("TCheckbutton",
+                  background=[("active", bg)],
+                  foreground=[("active", pal["text"]),
+                              ("disabled", pal["text_disabled"])],
+                  indicatorbackground=[("selected", pal["select_bg"]),
+                                       ("active", pal["input_bg"])],
+                  indicatorforeground=[("selected", pal["select_fg"])])
+        style.configure("TButton", padding=(14, 7), background=pal["button_bg"],
+                        foreground=pal["text"], bordercolor=pal["border"],
+                        lightcolor=pal["button_bg"],
+                        darkcolor=pal["button_bg"])
         style.map("TButton",
-                  background=[("pressed", "#e2e8f0"), ("active", "#eef2f7")],
-                  bordercolor=[("active", "#0d7490")])
-        style.configure("TCombobox", padding=(6, 4), fieldbackground="#ffffff",
-                        background="#ffffff", foreground="#1f2937",
-                        arrowcolor="#4b5563")
+                  background=[("pressed", pal["button_pressed"]),
+                              ("active", pal["button_active"])],
+                  foreground=[("disabled", pal["text_disabled"]),
+                              ("!disabled", pal["text"])],
+                  bordercolor=[("active", pal["select_bg"]),
+                               ("focus", pal["select_bg"])],
+                  lightcolor=[("pressed", pal["button_pressed"]),
+                              ("active", pal["button_active"])],
+                  darkcolor=[("pressed", pal["button_pressed"]),
+                             ("active", pal["button_active"])])
+        style.configure("TCombobox", padding=(6, 4),
+                        fieldbackground=pal["input_bg"],
+                        background=pal["button_bg"],
+                        foreground=pal["input_fg"],
+                        arrowcolor=pal["arrow"],
+                        bordercolor=pal["border"],
+                        lightcolor=pal["button_bg"],
+                        darkcolor=pal["button_bg"])
         style.map("TCombobox",
-                  fieldbackground=[("readonly", "#ffffff")],
-                  background=[("readonly", "#ffffff")],
-                  selectbackground=[("readonly", "#ffffff")],
-                  selectforeground=[("readonly", "#1f2937")])
-        style.configure("TSpinbox", fieldbackground="#ffffff", background="#ffffff",
-                        arrowcolor="#4b5563", padding=(4, 3))
+                  fieldbackground=[("readonly", pal["input_bg"]),
+                                   ("disabled", pal["surface_alt"])],
+                  background=[("readonly", pal["button_bg"]),
+                              ("active", pal["button_active"])],
+                  foreground=[("readonly", pal["input_fg"]),
+                              ("disabled", pal["text_disabled"])],
+                  arrowcolor=[("disabled", pal["text_disabled"]),
+                              ("!disabled", pal["arrow"])],
+                  selectbackground=[("readonly", pal["select_bg"])],
+                  selectforeground=[("readonly", pal["select_fg"])])
+        style.configure("TSpinbox", fieldbackground=pal["input_bg"],
+                        background=pal["button_bg"],
+                        foreground=pal["input_fg"],
+                        arrowcolor=pal["arrow"],
+                        bordercolor=pal["border"],
+                        lightcolor=pal["button_bg"],
+                        darkcolor=pal["button_bg"],
+                        padding=(4, 3))
         style.map("TSpinbox",
-                  fieldbackground=[("!disabled", "#ffffff")],
-                  background=[("!disabled", "#ffffff")])
-        style.configure("Treeview", rowheight=28, background="#ffffff",
-                        fieldbackground="#ffffff", borderwidth=0)
-        style.configure("Treeview.Heading", padding=(8, 7), background="#eef1f5",
-                        relief="flat")
-        style.map("Treeview.Heading", background=[("active", "#e2e8f0")])
-        style.map("Treeview", background=[("selected", "#0d7490")],
-                  foreground=[("selected", "#ffffff")])
-        style.configure("Status.TFrame", background="#eef1f5")
-        style.configure("Status.TLabel", background="#eef1f5",
-                        foreground="#4b5563", padding=(12, 7))
-        style.configure("OpenSUSE.TLabel", background="#fff4e5",
-                        foreground="#7c2d12", padding=(10, 8))
+                  fieldbackground=[("!disabled", pal["input_bg"]),
+                                   ("disabled", pal["surface_alt"])],
+                  background=[("!disabled", pal["button_bg"])],
+                  foreground=[("!disabled", pal["input_fg"]),
+                              ("disabled", pal["text_disabled"])],
+                  arrowcolor=[("!disabled", pal["arrow"]),
+                              ("disabled", pal["text_disabled"])])
+        style.configure("TEntry", fieldbackground=pal["input_bg"],
+                        background=pal["button_bg"],
+                        foreground=pal["input_fg"],
+                        insertcolor=pal["input_fg"],
+                        bordercolor=pal["border"],
+                        lightcolor=pal["button_bg"],
+                        darkcolor=pal["button_bg"],
+                        selectbackground=pal["select_bg"],
+                        selectforeground=pal["select_fg"],
+                        padding=(6, 4))
+        style.map("TEntry",
+                  fieldbackground=[("disabled", pal["surface_alt"])],
+                  foreground=[("disabled", pal["text_disabled"])],
+                  bordercolor=[("focus", pal["select_bg"])])
+        style.configure("Treeview", rowheight=28, background=pal["surface"],
+                        fieldbackground=pal["surface"],
+                        foreground=pal["text"], bordercolor=pal["border"],
+                        lightcolor=pal["border"], darkcolor=pal["border"],
+                        borderwidth=0)
+        style.configure("Treeview.Heading", padding=(8, 7),
+                        background=pal["heading_bg"],
+                        foreground=pal["text"], relief="flat",
+                        bordercolor=pal["border"],
+                        lightcolor=pal["heading_bg"],
+                        darkcolor=pal["heading_bg"])
+        style.map("Treeview.Heading",
+                  background=[("active", pal["heading_active"])],
+                  foreground=[("active", pal["text"])])
+        style.map("Treeview",
+                  background=[("selected", pal["select_bg"])],
+                  foreground=[("selected", pal["select_fg"])])
+        for orient in ("Vertical", "Horizontal"):
+            style.configure(
+                f"{orient}.TScrollbar",
+                background=pal["scroll_thumb"],
+                troughcolor=pal["scroll_trough"],
+                bordercolor=pal["scroll_trough"],
+                arrowcolor=pal["arrow"],
+                lightcolor=pal["scroll_thumb"],
+                darkcolor=pal["scroll_thumb"],
+                gripcount=0,
+            )
+            style.map(
+                f"{orient}.TScrollbar",
+                background=[("pressed", pal["scroll_active"]),
+                            ("active", pal["scroll_active"])],
+                arrowcolor=[("disabled", pal["text_disabled"]),
+                            ("!disabled", pal["arrow"])],
+            )
+        style.configure("Status.TFrame", background=pal["status_bg"])
+        style.configure("Status.TLabel", background=pal["status_bg"],
+                        foreground=pal["status_fg"], padding=(12, 7))
+        style.configure("OpenSUSE.TLabel", background=pal["notice_bg"],
+                        foreground=pal["notice_fg"], padding=(10, 8))
+        if hasattr(self, "tree"):
+            self._apply_tree_tags()
+
+    def _apply_tree_tags(self):
+        pal = self.colors
+        self.tree.tag_configure("current", foreground=pal["text_disabled"])
+        self.tree.tag_configure("odd", background=pal["surface_odd"])
+
+    def toggle_dark_mode(self):
+        """Alterna entre tema claro y oscuro manteniendo el texto legible."""
+        self.dark_mode = bool(self.dark_var.get())
+        self._setup_style()
 
     # ----- construcción de la interfaz -----
 
@@ -1508,7 +1928,11 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
             side="left", padx=(8, 0))
         self.subvol_label = ttk.Label(top, text="")
         self.subvol_label.pack(side="left", padx=14)
-        self.schedule_label = ttk.Label(top, text="", foreground="#4b5563")
+        self.dark_toggle = ttk.Checkbutton(
+            top, text="Modo oscuro", variable=self.dark_var,
+            command=self.toggle_dark_mode)
+        self.dark_toggle.pack(side="right", padx=(10, 0))
+        self.schedule_label = ttk.Label(top, text="", style="Muted.TLabel")
         self.schedule_label.pack(side="right")
         self.distro_notice = None
         if self.is_opensuse:
@@ -1530,6 +1954,7 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
         for text, cmd in (
             ("Crear snapshot", self.create_snapshot),
             ("Ver cambios", self.show_changes),
+            ("Editar etiqueta", self.edit_snapshot_label),
             ("Eliminar", self.delete_snapshot),
             ("Restaurar", self.rollback_snapshot),
             ("Regenerar GRUB", self.regenerate_grub),
@@ -1555,8 +1980,7 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
         self.tree.configure(yscrollcommand=scroll.set)
         self.tree.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-        self.tree.tag_configure("current", foreground="#9ca3af")
-        self.tree.tag_configure("odd", background="#f7f9fb")
+        self._apply_tree_tags()
         self.tree.bind("<Double-1>", lambda _e: self.show_changes())
 
     # ----- utilidades de la interfaz -----
@@ -1601,21 +2025,13 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
         number = int(sel[0])
         return next((s for s in self.snapshots if s["number"] == number), None)
 
-    def _after_change(self, message):
-        """Tras crear o eliminar: refresca la lista y actualiza GRUB si es posible."""
-        if grub_integration_ready() and grub_mkconfig_command() is not None:
-            self.regenerate_grub(
-                then=lambda _r: self.refresh_snapshots(note=f"{message} · GRUB actualizado"),
-                on_error=lambda _e: self.refresh_snapshots(
-                    note=f"{message} · GRUB no actualizado"
-                ),
-            )
-        else:
-            self.refresh_snapshots(note=message)
+    def _grub_update_available(self):
+        """True si tras crear/eliminar se puede regenerar GRUB en la misma elevación."""
+        return grub_integration_ready() and grub_mkconfig_command() is not None
 
     # ----- carga de datos -----
 
-    def refresh_configs(self):
+    def refresh_configs(self, note=""):
         def done(configs):
             self._configs = dict(configs)
             names = [name for name, _ in configs]
@@ -1623,14 +2039,14 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
             if names:
                 if self.config_var.get() not in names:
                     self.config_var.set(names[0])
-                self.refresh_snapshots()
+                self.refresh_snapshots(note=note)
             else:
                 self.status.set("No hay configuraciones de Snapper. "
                                 "Crea una con: sudo snapper -c root create-config /")
 
         self.run_bg("Leyendo configuraciones de Snapper…", snap_configs, done)
 
-    def refresh_snapshots(self, note=""):
+    def refresh_snapshots(self, note="", then=None):
         cfg = self.config_var.get()
         if not cfg:
             return
@@ -1660,6 +2076,8 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
             self._update_schedule(timer)
             suffix = f" · {note}" if note else ""
             self.status.set(f"{len(snaps)} entradas en la configuración '{cfg}'{suffix}")
+            if then is not None:
+                then()
 
         self.run_bg(f"Leyendo snapshots de '{cfg}'…", work, done)
 
@@ -1700,7 +2118,7 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
     # ----- acciones -----
 
     def create_snapshot(self):
-        """Pide el nombre y después crea el snapshot (e inicializa Snapper si hace falta)."""
+        """Crea el snapshot; si el diálogo falla, lo crea con el nombre automático."""
         cfg = self.config_var.get()
         if not cfg:
             if not messagebox.askyesno(
@@ -1712,24 +2130,80 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
             ):
                 return
         default_name = "Manual " + datetime.now().strftime("%Y-%m-%d %H:%M")
-        desc = simpledialog.askstring(APP_NAME, "Nombre identificativo del snapshot:",
-                                      initialvalue=default_name, parent=self)
+        try:
+            desc = LabelDialog(
+                self,
+                "Crear snapshot",
+                "Nombre o etiqueta del snapshot:",
+                default_name,
+            ).show()
+        except Exception:  # noqa: BLE001 - se sigue con el nombre automático
+            traceback.print_exc()
+            desc = default_name
         if desc is None:
             self.status.set("Creación de snapshot cancelada")
             return
-        desc = desc.strip() or default_name
+        desc = desc.replace("\n", " ").strip() or default_name
+        update_grub = self._grub_update_available()
+        grub_note = " · GRUB actualizado" if update_grub else ""
         if not cfg:
+            note = f"Configuración 'root' creada y snapshot creado: {desc}{grub_note}"
+
             def on_init_done(_r):
-                self.refresh_configs()
-                self._after_change(f"Configuración 'root' creada y snapshot creado: {desc}")
+                self.refresh_configs(note=note)
+
+            def on_init_error(_exc):
+                self.refresh_configs(note="Revisa el estado tras el error")
 
             self.run_bg("Creando configuración inicial 'root' y snapshot…",
-                        lambda: snap_init_and_create(desc),
-                        on_init_done)
+                        lambda: snap_init_and_create(
+                            desc, regenerate_grub=update_grub),
+                        on_init_done, on_error=on_init_error)
             return
+        note = f"Snapshot creado en '{cfg}': {desc}{grub_note}"
+
+        def on_created(_r):
+            self.refresh_snapshots(note=note)
+
+        def on_create_error(_exc):
+            self.refresh_snapshots(note="Revisa el estado tras el error")
+
         self.run_bg("Creando snapshot…",
-                    lambda: snap_create(cfg, desc),
-                    lambda _r: self._after_change(f"Snapshot creado en '{cfg}': {desc}"))
+                    lambda: snap_create(cfg, desc, regenerate_grub=update_grub),
+                    on_created, on_error=on_create_error)
+
+    def edit_snapshot_label(self):
+        """Edita la etiqueta/descripción de un snapshot ya creado."""
+        s = self.selected()
+        if not s:
+            return
+        if s["number"] == 0:
+            messagebox.showwarning(
+                APP_NAME, "El sistema actual (0) no se puede renombrar.",
+                parent=self)
+            return
+        cfg, number = self.config_var.get(), s["number"]
+        try:
+            desc = LabelDialog(
+                self,
+                APP_NAME,
+                f"Nueva etiqueta para el snapshot #{number}:",
+                s.get("description", ""),
+            ).show()
+        except Exception as exc:  # noqa: BLE001
+            messagebox.showerror(
+                APP_NAME, f"No se pudo abrir el editor de etiqueta: {exc}",
+                parent=self)
+            return
+        if desc is None:
+            return
+        desc = desc.replace("\n", " ").strip()
+        self.run_bg(
+            f"Guardando etiqueta del snapshot #{number}…",
+            lambda: snap_modify_description(cfg, number, desc),
+            lambda _r: self.refresh_snapshots(
+                note=f"Etiqueta del snapshot #{number} actualizada"),
+        )
 
     def show_changes(self):
         s = self.selected()
@@ -1742,10 +2216,19 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
         cfg, number = self.config_var.get(), s["number"]
 
         def done(text):
+            pal = self.colors
             win = tk.Toplevel(self)
             win.title(f"Cambios desde el snapshot #{number} hasta el sistema actual")
             win.geometry("820x520")
-            txt = tk.Text(win, wrap="none", font=("monospace", 10))
+            win.configure(bg=pal["bg"])
+            txt = tk.Text(
+                win, wrap="none", font=("monospace", 10),
+                background=pal["text_bg"], foreground=pal["text_fg"],
+                insertbackground=pal["text_fg"],
+                selectbackground=pal["select_bg"],
+                selectforeground=pal["select_fg"],
+                highlightthickness=0, borderwidth=0,
+            )
             ys = ttk.Scrollbar(win, orient="vertical", command=txt.yview)
             xs = ttk.Scrollbar(win, orient="horizontal", command=txt.xview)
             txt.configure(yscrollcommand=ys.set, xscrollcommand=xs.set)
@@ -1774,9 +2257,19 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
                 "Esta acción no se puede deshacer.",
                 parent=self, icon="warning"):
             return
+        update_grub = self._grub_update_available()
+        grub_note = " · GRUB actualizado" if update_grub else ""
+        note = f"Snapshot #{number} eliminado{grub_note}"
+
+        def on_deleted(_r):
+            self.refresh_snapshots(note=note)
+
+        def on_delete_error(_exc):
+            self.refresh_snapshots(note="Revisa el estado tras el error")
+
         self.run_bg(f"Eliminando snapshot #{number}…",
-                    lambda: snap_delete(cfg, number),
-                    lambda _r: self._after_change(f"Snapshot #{number} eliminado"))
+                    lambda: snap_delete(cfg, number, regenerate_grub=update_grub),
+                    on_deleted, on_error=on_delete_error)
 
     def rollback_snapshot(self):
         s = self.selected()
@@ -1815,6 +2308,82 @@ class SnapperManagerApp(tk.Tk if tk is not None else object):
         self.run_bg("Actualizando GRUB…", regenerate_grub_config, done, on_error=on_error)
 
 
+class LabelDialog(tk.Toplevel if tk is not None else object):
+    """Diálogo propio y no bloqueante para escribir una etiqueta."""
+
+    def __init__(self, app, title, prompt, initial=""):
+        super().__init__(app)
+        self.app = app
+        self.result = None
+        self.title(title)
+        self.transient(app)
+        self.resizable(False, False)
+        self.configure(bg=app.colors["bg"])
+
+        outer = ttk.Frame(self, padding=14)
+        outer.pack(fill="both", expand=True)
+        outer.columnconfigure(0, weight=1)
+
+        ttk.Label(outer, text=prompt, wraplength=440,
+                  justify="left").grid(row=0, column=0, sticky="w", pady=(0, 8))
+
+        self.entry_var = tk.StringVar(value=initial)
+        self.entry = ttk.Entry(outer, textvariable=self.entry_var, width=52)
+        self.entry.grid(row=1, column=0, sticky="ew", pady=(0, 12))
+
+        buttons = ttk.Frame(outer)
+        buttons.grid(row=2, column=0, sticky="e")
+        ttk.Button(buttons, text="Cancelar",
+                   command=self._cancel).pack(side="right", padx=(8, 0))
+        ttk.Button(buttons, text="Aceptar",
+                   command=self._accept).pack(side="right")
+
+        self.bind("<Return>", lambda _event: self._accept())
+        self.bind("<Escape>", lambda _event: self._cancel())
+        self.protocol("WM_DELETE_WINDOW", self._cancel)
+
+        self.update_idletasks()
+        self._center()
+        self.deiconify()
+        try:
+            self.update()
+        except tk.TclError:
+            pass
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+        try:
+            self.lift()
+            self.focus_force()
+            self.entry.focus_set()
+            self.entry.selection_range(0, "end")
+            self.entry.icursor("end")
+        except tk.TclError:
+            pass
+
+    def _center(self):
+        width, height = self.winfo_reqwidth(), self.winfo_reqheight()
+        parent = self.app
+        x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
+        y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 2)
+        x = max(20, min(x, self.winfo_screenwidth() - width - 20))
+        y = max(20, min(y, self.winfo_screenheight() - height - 20))
+        self.geometry(f"+{x}+{y}")
+
+    def _accept(self):
+        self.result = self.entry_var.get()
+        self.destroy()
+
+    def _cancel(self):
+        self.result = None
+        self.destroy()
+
+    def show(self):
+        self.wait_window(self)
+        return self.result
+
+
 class SettingsDialog(tk.Toplevel if tk is not None else object):
     """Diálogo para revisar y ajustar la configuración de Snapper."""
 
@@ -1836,6 +2405,7 @@ class SettingsDialog(tk.Toplevel if tk is not None else object):
         self.title(f"Configuración de Snapper — {config}")
         self.resizable(False, False)
         self.transient(app)
+        self.configure(bg=app.colors["bg"])
 
         self.timeline_create = tk.BooleanVar(value=self._is_yes("TIMELINE_CREATE"))
         self.timeline_cleanup = tk.BooleanVar(value=self._is_yes("TIMELINE_CLEANUP"))
@@ -1887,13 +2457,13 @@ class SettingsDialog(tk.Toplevel if tk is not None else object):
                      values=list(self._freq_map), state="readonly",
                      width=32).grid(row=0, column=1, sticky="ew", padx=(10, 0))
 
-        ttk.Label(schedule, text=self._timer_status_text(), foreground="#4b5563",
+        ttk.Label(schedule, text=self._timer_status_text(), style="Muted.TLabel",
                   wraplength=500, justify="left").grid(
                       row=1, column=0, columnspan=2, sticky="w", pady=(8, 0))
         ttk.Label(schedule,
                   text="El temporizador de systemd decide cada cuánto se crea la copia. "
                        "Los límites de retención solo deciden cuántas se conservan.",
-                  foreground="#6b7280", wraplength=500, justify="left").grid(
+                  style="Faint.TLabel", wraplength=500, justify="left").grid(
                       row=2, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         options = ttk.LabelFrame(outer, text="Copias automáticas", padding=10)
@@ -1917,7 +2487,7 @@ class SettingsDialog(tk.Toplevel if tk is not None else object):
                             row=row, column=column * 2 + 1, sticky="w",
                             padx=(8, 28), pady=2)
         ttk.Label(retention, text="0 significa no conservar copias de ese periodo.",
-                  foreground="#6b7280").grid(
+                  style="Faint.TLabel").grid(
                       row=3, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
         numbered = ttk.LabelFrame(outer, text="Copias numeradas (manuales y pre/post)",
@@ -1933,7 +2503,7 @@ class SettingsDialog(tk.Toplevel if tk is not None else object):
                     textvariable=self.number_limit_important).grid(
                         row=0, column=3, sticky="w", padx=(8, 0), pady=2)
         ttk.Label(numbered, text="0 significa no conservar copias numeradas.",
-                  foreground="#6b7280").grid(
+                  style="Faint.TLabel").grid(
                       row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
 
         buttons = ttk.Frame(outer)
@@ -2074,13 +2644,22 @@ def show_fatal(message):
 def main():
     # La ventana de preparación inicial se ejecuta en un proceso propio para
     # no mezclar los bucles de eventos de Qt y tkinter en el mismo proceso.
+    theme_pref = None
+    for arg in sys.argv[1:]:
+        if arg in ("--dark", "--oscuro"):
+            theme_pref = "dark"
+        elif arg in ("--light", "--claro"):
+            theme_pref = "light"
+
     if "--setup" in sys.argv[1:]:
         return run_setup_assistant()
 
     if setup_needed():
+        setup_cmd = [sys.executable, SCRIPT_PATH, "--setup"]
+        if theme_pref:
+            setup_cmd.append("--" + theme_pref)
         try:
-            proc = subprocess.run(
-                [sys.executable, SCRIPT_PATH, "--setup"], check=False)
+            proc = subprocess.run(setup_cmd, check=False)
         except OSError as exc:
             show_fatal(f"No se pudo abrir la ventana de preparación: {exc}")
             return 1
@@ -2102,7 +2681,7 @@ def main():
                    + SNAPPER_HINTS.get(family, "el gestor de paquetes de tu distribución"))
         return 1
     try:
-        app = SnapperManagerApp()
+        app = SnapperManagerApp(theme=theme_pref)
     except tk.TclError as exc:
         show_fatal(f"No se pudo abrir la interfaz gráfica (¿hay pantalla?): {exc}")
         return 1
