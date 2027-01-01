@@ -101,10 +101,35 @@ _GRUB_BTRFS_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64
 </svg>
 """
 
-_APP_INSTALLER_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
-  <rect x="4" y="4" width="56" height="56" rx="14" fill="#3f3f46"/>
-  <path d="M32 16v20m0 0l-9-9m9 9l9-9" stroke="#ffffff" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-  <path d="M18 44h28" stroke="#ffffff" stroke-width="4.5" stroke-linecap="round" fill="none"/>
+_APP_INSTALLER_SVG = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="fondo" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#26344a"/>
+      <stop offset="1" stop-color="#121826"/>
+    </linearGradient>
+    <linearGradient id="brillo" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity="0.14"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="caja" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#a5b4fc"/>
+      <stop offset="0.55" stop-color="#818cf8"/>
+      <stop offset="1" stop-color="#6366f1"/>
+    </linearGradient>
+    <linearGradient id="tapa" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#c7d2fe"/>
+      <stop offset="1" stop-color="#818cf8"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#fondo)"/>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#brillo)"/>
+  <path d="M128 46 V110" fill="none" stroke="#eef2ff" stroke-width="16" stroke-linecap="round"/>
+  <path d="M100 84 L128 112 L156 84" fill="none" stroke="#eef2ff" stroke-width="16" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M64 148 L40 114 L100 130 L108 148 Z" fill="url(#tapa)"/>
+  <path d="M192 148 L216 114 L156 130 L148 148 Z" fill="url(#caja)"/>
+  <path d="M64 146 H192 V194 A16 16 0 0 1 176 210 H80 A16 16 0 0 1 64 194 Z" fill="url(#caja)"/>
+  <path d="M128 146 V210" stroke="#4f46e5" stroke-opacity="0.45" stroke-width="4"/>
+  <path d="M200 54 L205 67 L218 72 L205 77 L200 90 L195 77 L182 72 L195 67 Z" fill="#fde68a"/>
 </svg>
 """
 
@@ -3350,6 +3375,116 @@ _HELIUM_PNG_B64 = (
     "TkSuQmCC"
 )
 
+_RUSTDESK_PNG_B64 = (
+    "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"
+)
+
 BUILTIN_ICONS: dict[str, tuple[bytes, str]] = {
     "jetbrains-toolbox.svg": (_JETBRAINS_TOOLBOX_SVG, ".svg"),
     "grub-btrfs.svg": (_GRUB_BTRFS_SVG, ".svg"),
@@ -3365,6 +3500,7 @@ BUILTIN_ICONS: dict[str, tuple[bytes, str]] = {
     "hex.png": (base64.b64decode(_HEX_PNG_B64), ".png"),
     "artcraft.png": (base64.b64decode(_ARTCRAFT_PNG_B64), ".png"),
     "brave-origin.svg": (_BRAVE_ORIGIN_SVG, ".svg"),
+    "rustdesk.png": (base64.b64decode(_RUSTDESK_PNG_B64), ".png"),
 }
 
 ProgressCallback = Callable[[str, int | None], None]
@@ -3434,6 +3570,7 @@ class AppEntry:
     extra_desktop_keys: dict[str, str] = field(default_factory=dict)
     shell_env: dict[str, str] = field(default_factory=dict)
     requires_root: bool = False
+    system_deps: tuple[str, ...] = field(default_factory=tuple)
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "AppEntry":
@@ -3457,6 +3594,7 @@ class AppEntry:
             extra_desktop_keys=dict(data.get("extra_desktop_keys", {})),
             shell_env=dict(data.get("shell_env", {})),
             requires_root=bool(data.get("requires_root", False)),
+            system_deps=tuple(data.get("system_deps") or ()),
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -3787,6 +3925,7 @@ def get_builtin_apps() -> list[AppEntry]:
             resolver_hint="handy_appimage",
             icon="handy.png",
             builtin=True,
+            system_deps=("wl-clipboard",),
         ),
         AppEntry(
             id="hex",
@@ -3803,6 +3942,7 @@ def get_builtin_apps() -> list[AppEntry]:
             startup_wm_class="anomaly.hex",
             install_kind="shell_script",
             builtin=True,
+            system_deps=("wl-clipboard",),
         ),
         AppEntry(
             id="helium",
@@ -3853,6 +3993,24 @@ def get_builtin_apps() -> list[AppEntry]:
             desktop_id="ai.storyteller.artcraft-launcher.desktop",
             startup_wm_class="ai.storyteller.artcraft-launcher",
             resolver_hint="artcraft_appimage",
+            builtin=True,
+        ),
+        AppEntry(
+            id="rustdesk",
+            name="RustDesk",
+            url="https://github.com/rustdesk/rustdesk/releases/latest",
+            fallback_url=(
+                "https://github.com/rustdesk/rustdesk/releases/download/"
+                "1.5.5/rustdesk-1.5.5-x86_64.AppImage"
+            ),
+            description="Escritorio remoto y acceso remoto de código abierto.",
+            category="Internet",
+            desktop_category="Network",
+            icon="rustdesk.png",
+            binary_name="rustdesk",
+            desktop_id="rustdesk.desktop",
+            startup_wm_class="rustdesk",
+            resolver_hint="rustdesk_appimage",
             builtin=True,
         ),
     ]
@@ -4331,6 +4489,48 @@ def resolve_download_url(
             version=ver_m.group(1) if ver_m else "",
             package_kind="appimage",
         )
+
+    # Resolver específico para RustDesk AppImage (última release de GitHub)
+    if resolver_hint == "rustdesk_appimage":
+        client_rd = session or requests.Session()
+        arch = "aarch64" if _is_arm64() else "x86_64"
+        api_url = "https://api.github.com/repos/rustdesk/rustdesk/releases/latest"
+        try:
+            response = client_rd.get(
+                api_url,
+                headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"},
+                timeout=timeout,
+            )
+            response.raise_for_status()
+            release = response.json()
+            tag = str(release.get("tag_name") or "").lstrip("v")
+            for asset in release.get("assets", []):
+                name = str(asset.get("name") or "")
+                url = str(asset.get("browser_download_url") or "")
+                match = re.fullmatch(
+                    rf"rustdesk-([0-9][0-9A-Za-z.+_-]*)-{re.escape(arch)}\.AppImage",
+                    name,
+                    re.IGNORECASE,
+                )
+                if match and url:
+                    return ResolvedDownload(
+                        url=url,
+                        filename=name,
+                        version=tag or match.group(1),
+                        package_kind="appimage",
+                    )
+        except (requests.RequestException, ValueError):
+            pass
+        if fallback_url and arch in fallback_url.lower():
+            fname = _filename_from_url(fallback_url) or f"rustdesk-{arch}.AppImage"
+            ver_m = re.search(r"rustdesk-([0-9][0-9A-Za-z.+_-]*)-", fname)
+            return ResolvedDownload(
+                url=fallback_url,
+                filename=fname,
+                version=ver_m.group(1) if ver_m else "",
+                package_kind="appimage",
+            )
+        raise ResolutionError(f"La última versión de RustDesk no ofrece un AppImage para {arch}.")
 
     client = session or requests.Session()
     direct_name = _filename_from_url(source_url)
@@ -4957,6 +5157,28 @@ def build_system_package_install_script(app: AppEntry, distro: DistroProfile) ->
     return "\n".join(lines) + "\n"
 
 
+def build_system_deps_script(packages: tuple[str, ...], distro: DistroProfile) -> str:
+    """Genera un script para instalar paquetes adicionales con el gestor del sistema."""
+    pkgs = " ".join(shlex.quote(pkg) for pkg in packages)
+    lines = ["#!/usr/bin/env bash", "set -euo pipefail"]
+    if distro.family == "debian":
+        lines.extend([
+            "apt-get update",
+            f"DEBIAN_FRONTEND=noninteractive apt-get install -y {pkgs}",
+        ])
+    elif distro.family == "fedora":
+        lines.append(f"dnf install -y {pkgs}")
+    elif distro.family == "arch":
+        lines.append(f"pacman -S --noconfirm --needed {pkgs}")
+    elif distro.family == "suse":
+        lines.append(f"zypper --non-interactive install {pkgs}")
+    else:
+        raise RuntimeError(
+            f"Distribución '{distro.pretty_name}' no soportada para instalar dependencias."
+        )
+    return "\n".join(lines) + "\n"
+
+
 def build_system_package_uninstall_script(app: AppEntry, distro: DistroProfile) -> str:
     """Genera un script shell de desinstalación mediante el gestor de paquetes del sistema."""
     pkg_name = app.binary_name or app.id
@@ -5285,6 +5507,56 @@ class AppInstaller:
 
         return AppStatus(state="not_installed")
 
+    def _request_admin_permissions(
+        self,
+        app: AppEntry,
+        report: Callable[[str, int | None], None],
+    ) -> None:
+        """Solicita permisos de administrador mediante pkexec antes de instalar cualquier app."""
+        if os.geteuid() == 0:
+            return
+        if not shutil.which("pkexec"):
+            raise InstallError(
+                "No se encontró 'pkexec' para solicitar permisos de administrador."
+            )
+        report(f"Solicitando permisos de administrador para instalar {app.name}...", None)
+        true_cmd = shutil.which("true") or "true"
+        proc = subprocess.run(
+            ["pkexec", true_cmd],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout or "permiso denegado").strip()
+            raise InstallError(
+                f"No se concedieron permisos de administrador para instalar {app.name}: {detail}"
+            )
+
+    def _install_system_deps(
+        self,
+        app: AppEntry,
+        report: Callable[[str, int | None], None],
+    ) -> None:
+        """Instala paquetes del sistema necesarios para la aplicación (p. ej. wl-clipboard)."""
+        if not app.system_deps:
+            return
+        dep_binary = {"wl-clipboard": "wl-copy"}
+        missing = [
+            dep
+            for dep in app.system_deps
+            if dep_binary.get(dep) and not shutil.which(dep_binary[dep])
+        ]
+        if not missing:
+            return
+        report(f"Instalando dependencias de {app.name}: {', '.join(missing)}...", None)
+        distro = detect_distro()
+        try:
+            script = build_system_deps_script(tuple(missing), distro)
+        except RuntimeError as exc:
+            raise InstallError(str(exc)) from exc
+        _run_privileged_script(script)
+
     def install(
         self,
         app: AppEntry,
@@ -5295,6 +5567,9 @@ class AppInstaller:
         def report(msg: str, pct: int | None = None) -> None:
             if progress is not None:
                 progress(msg, pct)
+
+        self._request_admin_permissions(app, report)
+        self._install_system_deps(app, report)
 
         if app.install_kind == "git_make_system":
             return self._install_git_make_system(app, report=report, add_to_menu=add_to_menu)
@@ -5541,6 +5816,21 @@ class AppInstaller:
         if not shutil.which("sh"):
             raise InstallError("No se encontró 'sh' para ejecutar el instalador oficial.")
         if app.id == "hex" and action == "install":
+            # Hex rechaza instalar en directorios con permisos de escritura para grupo u otros
+            # (~/.local/bin, ~/.local/share/applications, ~/.config/autostart y ~/.config/systemd/user).
+            config_home = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
+            hex_dirs = (
+                self.paths.bin_dir,
+                self.paths.applications_dir,
+                self.paths.applications_dir.parent,
+                config_home / "autostart",
+                config_home / "systemd" / "user",
+            )
+            for target_dir in hex_dirs:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                dir_mode = target_dir.stat().st_mode
+                if dir_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                    target_dir.chmod(stat.S_IMODE(dir_mode) & ~(stat.S_IWGRP | stat.S_IWOTH))
             # Descargar por separado evita que sh oculte un fallo de descarga.
             self.paths.cache_dir.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(prefix="hex-install-", dir=self.paths.cache_dir) as tmp:
