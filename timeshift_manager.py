@@ -203,12 +203,29 @@ def run_privileged_script(script_text, timeout=900):
 # Deteccion de Btrfs y subvolumenes
 # ---------------------------------------------------------------------------
 
-def is_btrfs_root():
+def root_filesystem_fstype():
+    """Devuelve el tipo de sistema de archivos montado en / (minusculas)."""
     try:
-        out = run_cmd(["findmnt", "-n", "-o", "FSTYPE", "/"], privileged=False)
-        return "btrfs" in out.lower()
+        out = run_cmd(["findmnt", "-n", "-o", "FSTYPE", "/"], timeout=15)
+        for line in out.splitlines():
+            value = line.strip().lower()
+            if value:
+                return value
     except Exception:
-        return False
+        pass
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                parts = line.split()
+                if len(parts) >= 3 and parts[1] == "/":
+                    return parts[2].strip().lower()
+    except Exception:
+        pass
+    return ""
+
+
+def is_btrfs_root():
+    return root_filesystem_fstype() == "btrfs"
 
 
 def detect_subvolumes():
@@ -261,6 +278,34 @@ def detect_subvolumes():
         pass
 
     return btrfs_root, has_at, has_athome
+
+
+def detect_storage():
+    """Detecta el tipo de sistema de archivos raiz y los subvolumenes Btrfs.
+
+    Returns (kind, btrfs_root, has_at, has_athome), donde kind es:
+      - "btrfs": raiz Btrfs (requiere subvolumenes @ y @home)
+      - "ext4": raiz ext4 (se usara el modo RSYNC de Timeshift)
+      - "other": sistema no soportado por el asistente
+    """
+    fstype = root_filesystem_fstype()
+    btrfs_root, has_at, has_athome = detect_subvolumes()
+    if fstype == "btrfs":
+        kind = "btrfs"
+    elif fstype == "ext4":
+        kind = "ext4"
+    else:
+        kind = "other"
+    return kind, btrfs_root, has_at, has_athome
+
+
+def storage_requirements_ok(kind, has_at, has_athome):
+    """Btrfs exige @ y @home; ext4 no necesita subvolumenes (RSYNC)."""
+    if kind == "btrfs":
+        return bool(has_at and has_athome)
+    if kind == "ext4":
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -452,13 +497,23 @@ def write_timeshift_config(values):
         return DEFAULTS.get(default_key or key)
 
     backup_uuid = root_filesystem_uuid()
+    # El modo de Timeshift depende del sistema de archivos real de la raiz:
+    # Btrfs -> BTRFS; ext4 -> RSYNC (misma programacion, home y fecha).
+    kind, _btrfs_root, _has_at, _has_athome = detect_storage()
+    if kind == "btrfs":
+        btrfs_mode = True
+    elif kind == "ext4":
+        btrfs_mode = False
+    else:
+        btrfs_mode = _bool_str(setting("btrfs_mode")) == "true"
+
     # Formato real de /etc/timeshift/timeshift.json: todos los valores son
     # cadenas ("true"/"false" y numeros como texto).
     config = {
         "backup_device_uuid": backup_uuid,
         "parent_device_uuid": "",
         "do_first_run": "false",
-        "btrfs_mode": _bool_str(setting("btrfs_mode")),
+        "btrfs_mode": _bool_str(btrfs_mode),
         "include_btrfs_home_for_backup": _bool_str(
             setting("include_btrfs_home_for_backup")),
         # Compatibilidad con versiones antiguas de Timeshift
@@ -499,17 +554,17 @@ install -m 644 {shlex.quote(tmp)} {shlex.quote(str(TIMESHIFT_CONFIG_LEGACY))}
     run_privileged_script(script, timeout=120)
 
 
-def setup_cron_snapshot(values, privileged=True):
-    """Instala los cron de Timeshift y de actualizacion automatica de GRUB.
+def setup_cron_snapshot(values, privileged=True, grub_btrfs=True):
+    """Instala los cron de Timeshift y (en Btrfs) de actualizacion de GRUB.
 
     Timeshift crea /etc/cron.d/timeshift-hourly con esta misma linea y decide
     que snapshot toca crear (por defecto: 2 por hora y 1 diaria) al ejecutar
     'timeshift --check --scripted'. Se escribe el mismo formato para que
     Timeshift no duplique la tarea al cerrarse.
 
-    Tambien crea /etc/cron.d/timeshift-grub-update, que cada 15 minutos
-    regenera grub.cfg (update-grub / grub2-mkconfig / grub-mkconfig) para que
-    los snapshots recien creados aparezcan en el menu de GRUB.
+    En Btrfs tambien crea /etc/cron.d/timeshift-grub-update, que cada 15
+    minutos regenera grub.cfg para que los snapshots recien creados aparezcan
+    en el menu de GRUB. En ext4 (RSYNC) no se instala grub-btrfs ni esa tarea.
     """
     merged = dict(DEFAULTS)
     merged.update(values or {})
@@ -527,6 +582,24 @@ def setup_cron_snapshot(values, privileged=True):
     tmp_cron = Path("/tmp/timeshift-hourly.cron")
     tmp_cron.write_text("\n".join(cron_lines) + "\n", encoding="utf-8")
     os.chmod(tmp_cron, 0o644)
+
+    if not grub_btrfs:
+        script = f"""#!/usr/bin/env bash
+set -euo pipefail
+install -m 644 {shlex.quote(str(tmp_cron))} {shlex.quote(str(CRON_FILE))}
+# En ext4 (RSYNC) los snapshots no se integran en GRUB: retira tareas antiguas
+rm -f {shlex.quote(str(GRUB_UPDATE_CRON))} {shlex.quote(str(GRUB_UPDATE_SCRIPT))}
+rm -f {shlex.quote(str(LEGACY_CRON_FILE))} {shlex.quote(str(LEGACY_WRAPPER_PATH))}
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl enable --now cron >/dev/null 2>&1 || systemctl enable --now crond >/dev/null 2>&1 || true
+  systemctl reload cron >/dev/null 2>&1 || systemctl reload crond >/dev/null 2>&1 || true
+fi
+"""
+        if privileged:
+            run_privileged_script(script, timeout=120)
+        else:
+            subprocess.run(["bash", "-c", script], check=True)
+        return
 
     # Script que regenera GRUB según la distribución para que los snapshots
     # nuevos aparezcan automáticamente en el menú de arranque. Usa flock para
@@ -626,22 +699,37 @@ def root_run(values, dry=False):
     if family == "unknown":
         sys.exit("Distribucion no soportada.")
 
+    kind, _btrfs_root, has_at, has_athome = detect_storage()
+    if not storage_requirements_ok(kind, has_at, has_athome):
+        if kind == "btrfs":
+            print("@@ERROR La raiz es Btrfs pero faltan los subvolumenes @ y @home.", flush=True)
+        else:
+            print("@@ERROR Sistema de archivos raiz no compatible (solo Btrfs con @ y @home, o ext4).", flush=True)
+        return 1
+    use_btrfs = kind == "btrfs"
+    values = dict(values or {})
+    values["btrfs_mode"] = use_btrfs
+
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     print(f"@@STEP 0 Requisitos del sistema", flush=True)
-    print(f"@@INFO Sistema: {distro_family()} | Familia: {family}", flush=True)
+    print(f"@@INFO Sistema: {distro_family()} | Familia: {family} | "
+          f"Modo Timeshift: {'BTRFS' if use_btrfs else 'RSYNC'}", flush=True)
 
     # Paso 1: Instalacion
     print(f"@@STEP 1 Instalar aplicaciones", flush=True)
     try:
-        print("@@LOG Instalando paquetes del sistema (timeshift, dependencias Btrfs, git, make)...", flush=True)
+        print("@@LOG Instalando paquetes del sistema (timeshift, dependencias, git, make)...", flush=True)
         install_packages(privileged=True)
         print("@@OK Paquetes instalados correctamente.", flush=True)
-        if not grub_btrfs_installed():
-            print("@@LOG grub-btrfs no encontrado. Descargando desde GitHub...", flush=True)
-            install_grub_btrfs_from_github()
-            print(f"@@OK grub-btrfs instalado desde {GRUB_BTRFS_REPO}", flush=True)
+        if use_btrfs:
+            if not grub_btrfs_installed():
+                print("@@LOG grub-btrfs no encontrado. Descargando desde GitHub...", flush=True)
+                install_grub_btrfs_from_github()
+                print(f"@@OK grub-btrfs instalado desde {GRUB_BTRFS_REPO}", flush=True)
+            else:
+                print("@@OK grub-btrfs ya esta instalado.", flush=True)
         else:
-            print("@@OK grub-btrfs ya esta instalado.", flush=True)
+            print("@@LOG ext4 detectado: no se instala grub-btrfs (solo aplica a Btrfs).", flush=True)
     except Exception as exc:
         print(f"@@ERROR {exc}", flush=True)
         return 1
@@ -650,9 +738,9 @@ def root_run(values, dry=False):
     print(f"@@STEP 2 Configurar Timeshift", flush=True)
     try:
         write_timeshift_config(values)
-        setup_cron_snapshot(values, privileged=True)
+        setup_cron_snapshot(values, privileged=True, grub_btrfs=use_btrfs)
         config_save(values)
-        print("@@OK Timeshift configurado correctamente.", flush=True)
+        print(f"@@OK Timeshift configurado correctamente en modo {'BTRFS' if use_btrfs else 'RSYNC'}.", flush=True)
     except Exception as exc:
         print(f"@@ERROR {exc}", flush=True)
         return 1
@@ -660,11 +748,14 @@ def root_run(values, dry=False):
     # Paso 3: Config GRUB
     print(f"@@STEP 3 Configurar Grub-Btrfs", flush=True)
     try:
-        if not grub_btrfs_installed():
-            print("@@LOG Instalando grub-btrfs desde GitHub...", flush=True)
-            install_grub_btrfs_from_github()
-        regenerate_grub(privileged=True)
-        print("@@OK GRUB regenerado correctamente con grub-btrfs.", flush=True)
+        if use_btrfs:
+            if not grub_btrfs_installed():
+                print("@@LOG Instalando grub-btrfs desde GitHub...", flush=True)
+                install_grub_btrfs_from_github()
+            regenerate_grub(privileged=True)
+            print("@@OK GRUB regenerado correctamente con grub-btrfs.", flush=True)
+        else:
+            print("@@OK No aplica en ext4 (RSYNC): se omite grub-btrfs.", flush=True)
     except Exception as exc:
         print(f"@@ERROR {exc}", flush=True)
         return 1
@@ -770,13 +861,13 @@ class AssistantWindow(QtWidgets.QWidget):
 
         self.steps = [
             ("requisitos", "Requisitos del sistema",
-             "Detecta distribucion, Btrfs y subvolumenes @ y @home."),
+             "Detecta distribucion y sistema de archivos raiz: Btrfs (con @ y @home) o ext4 (RSYNC)."),
             ("instalacion", "Instalar aplicaciones",
-             "Instala Timeshift, git, make, pkexec y grub-btrfs (desde GitHub si falta)."),
+             "Instala Timeshift, git, make, pkexec y grub-btrfs (solo en Btrfs, desde GitHub si falta)."),
             ("config_timeshift", "Configurar Timeshift",
-             "Escribe /etc/timeshift/timeshift.json (Btrfs, @ y @home; 2 por hora y 1 diaria)."),
+             "Escribe /etc/timeshift/timeshift.json (BTRFS con @ y @home, o RSYNC en ext4; 2 por hora y 1 diaria)."),
             ("config_grub", "Configurar Grub-Btrfs",
-             "Instala grub-btrfs, activa grub-btrfsd (--timeshift-auto) y actualiza GRUB cada 15 min como respaldo."),
+             "En Btrfs instala grub-btrfs, activa grub-btrfsd (--timeshift-auto) y actualiza GRUB cada 15 min; en ext4 no aplica."),
             ("final", "Finalizado",
              "Resumen y recomendaciones de uso."),
         ]
@@ -881,61 +972,51 @@ class AssistantWindow(QtWidgets.QWidget):
     # ------------------------------------------------------------------ deteccion inicial
     def _detect_and_show(self):
         family = distro_family()
-        # detect_subvolumes() retorna (btrfs_root, has_at, has_athome)
-        btrfs_root, has_at, has_athome = detect_subvolumes()
+        kind, btrfs_root, has_at, has_athome = detect_storage()
+        fstype = root_filesystem_fstype() or "desconocido"
 
         # Colores: SI en verde, NO en rojo (mas claros en tema oscuro)
         dark = _is_dark_theme(self)
         ok_color = "#34c759" if dark else "#27ae60"
         no_color = "#ff6b6b" if dark else "#c0392b"
+        muted_color = _secondary_text(self)
 
         def color_si_no(ok):
             if ok:
                 return f"<span style='color:{ok_color};'>SI</span>"
-            else:
-                return f"<span style='color:{no_color};'>NO</span>"
+            return f"<span style='color:{no_color};'>NO</span>"
 
-        # Mostrar la detección real; el botón solo exige Btrfs en la raíz,
-        # porque Timeshift funciona aunque los subvolúmenes tengan otros nombres.
-        btrfs_ok = btrfs_root
+        def color_subvol(ok):
+            if kind == "ext4":
+                return f"<span style='color:{muted_color};'>No aplica (RSYNC)</span>"
+            return color_si_no(ok)
+
         at_ok = has_at
         at_home_ok = has_athome
+        if kind == "btrfs":
+            mode_label = "BTRFS"
+        elif kind == "ext4":
+            mode_label = "RSYNC"
+        else:
+            mode_label = "No compatible"
 
-        # Mostrar en headline: formato simple con colores, sin RichText complejo
         info = (
             f"Distribución: {family}  |  "
-            f"Btrfs en raiz: {color_si_no(btrfs_ok)}  |  "
-            f"Subvolumen @: {color_si_no(at_ok)}  |  "
-            f"Subvolumen @home: {color_si_no(at_home_ok)}"
+            f"Raíz: {fstype} (modo {mode_label})  |  "
+            f"Subvolumen @: {color_subvol(at_ok)}  |  "
+            f"Subvolumen @home: {color_subvol(at_home_ok)}"
         )
         self.headline.setText(info)
-        # RichText para que el HTML con colores se muestre correctamente
         self.headline.setTextFormat(QtCore.Qt.TextFormat.RichText)
 
-        # Lógica flexible: al menos Btrfs en raíz es necesario para Timeshift
-        # Los subvolúmenes @ y @home son recomendados para Grub-Btrfs pero no obligatorios
-        self.requirements_ok = btrfs_ok  # Btrfs en raíz es el requisito mínimo
+        # Btrfs exige @ y @home; ext4 usa RSYNC y no necesita subvolumenes.
+        self.requirements_ok = storage_requirements_ok(
+            kind, has_at, has_athome)
+        self._storage_kind = kind
 
         # Semáforo inicial del paso de requisitos: verde si cumple, rojo si no.
         self.set_step_state(
             "requisitos", "done" if self.requirements_ok else "error")
-
-        # Información detallada para el usuario
-        details_parts = []
-        if btrfs_ok:
-            details_parts.append("Btrfs en raiz: OK")
-        else:
-            details_parts.append("Btrfs en raiz: NO detectado")
-        if at_ok:
-            details_parts.append("Subvolumen @: OK")
-        else:
-            details_parts.append("Subvolumen @: NO detectado")
-        if at_home_ok:
-            details_parts.append("Subvolumen @home: OK")
-        else:
-            details_parts.append("Subvolumen @home: NO detectado")
-
-        detail_text = " | ".join(details_parts)
 
         # Botón: siempre visible con texto "Iniciar"
         self.btn_start.setText("Iniciar")
@@ -952,12 +1033,22 @@ class AssistantWindow(QtWidgets.QWidget):
         # Aviso no bloqueante: se muestra cuando la ventana ya es visible.
         self._warning_message = None
         if not self.requirements_ok:
-            self._warning_message = (
-                "No se detectó Btrfs montado en la raíz (/).\n\n"
-                "El asistente necesita Btrfs para configurar Timeshift y Grub-Btrfs. "
-                "Revisa el particionado del sistema o ejecuta el asistente en un "
-                "sistema con Btrfs en la raíz."
-            )
+            if kind == "btrfs":
+                self._warning_message = (
+                    "La raíz es Btrfs pero no se detectaron los subvolúmenes "
+                    "@ y @home.\n\n"
+                    "El asistente necesita los subvolúmenes @ (raíz) y @home "
+                    "(home) para poder ejecutarse. Revisa el particionado o "
+                    "monta los subvolúmenes correctamente."
+                )
+            else:
+                self._warning_message = (
+                    f"El sistema de archivos de la raíz ({fstype}) no es "
+                    "compatible.\n\n"
+                    "El asistente solo admite Btrfs (con subvolúmenes @ y "
+                    "@home) o ext4 (con Timeshift en modo RSYNC). No se puede "
+                    "ejecutar en este sistema."
+                )
             QtCore.QTimer.singleShot(0, self._show_startup_warning)
 
     def _show_startup_warning(self):
@@ -987,6 +1078,20 @@ class AssistantWindow(QtWidgets.QWidget):
     def _run_all(self):
         current = "requisitos"
         try:
+            # Verifica de nuevo el sistema de archivos raiz antes de empezar
+            kind, _btrfs_root, has_at, has_athome = detect_storage()
+            if not storage_requirements_ok(kind, has_at, has_athome):
+                if kind == "btrfs":
+                    raise RuntimeError(
+                        "La raíz es Btrfs pero faltan los subvolúmenes @ y @home.")
+                raise RuntimeError(
+                    "Sistema de archivos raíz no compatible (solo Btrfs con @ y "
+                    "@home, o ext4).")
+            use_btrfs = kind == "btrfs"
+            mode_label = "BTRFS" if use_btrfs else "RSYNC"
+            values = dict(self.values)
+            values["btrfs_mode"] = use_btrfs
+
             # Paso 0: requisitos (solo deteccion, ya hecho)
             self._ui(lambda: self.set_step_state("requisitos", "done"))
             self._ui(lambda: self.progress.setValue(1))
@@ -1000,26 +1105,28 @@ class AssistantWindow(QtWidgets.QWidget):
             self._ui(lambda: self.set_step_state("instalacion", "done"))
             self._ui(lambda: self.progress.setValue(2))
 
-            if not grub_btrfs_installed():
+            if use_btrfs and not grub_btrfs_installed():
                 self._ui(lambda: self.headline.setText("Paso 1 de 4 · Instalando grub-btrfs desde GitHub..."))
                 install_grub_btrfs_from_github()
-            self._ui(lambda: self.headline.setText("Paso 2 de 4 · Configurar Timeshift"))
+            self._ui(lambda: self.headline.setText(
+                f"Paso 2 de 4 · Configurar Timeshift ({mode_label})"))
 
             # Paso 2: config timeshift
             current = "config_timeshift"
             self._ui(lambda: self.set_step_state("config_timeshift", "running"))
-            write_timeshift_config(self.values)
-            setup_cron_snapshot(self.values, privileged=True)
-            config_save(self.values)
+            write_timeshift_config(values)
+            setup_cron_snapshot(values, privileged=True, grub_btrfs=use_btrfs)
+            config_save(values)
             self._ui(lambda: self.set_step_state("config_timeshift", "done"))
             self._ui(lambda: self.progress.setValue(3))
 
             # Paso 3: config grub
             current = "config_grub"
             self._ui(lambda: self.set_step_state("config_grub", "running"))
-            if not grub_btrfs_installed():
-                install_grub_btrfs_from_github()
-            regenerate_grub(privileged=True)
+            if use_btrfs:
+                if not grub_btrfs_installed():
+                    install_grub_btrfs_from_github()
+                regenerate_grub(privileged=True)
             self._ui(lambda: self.set_step_state("config_grub", "done"))
             self._ui(lambda: self.progress.setValue(4))
 
